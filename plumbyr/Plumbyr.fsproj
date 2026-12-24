@@ -2,11 +2,12 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
     <RootNamespace>WindowsCleaner</RootNamespace>
-    <Version>1.0.4</Version>
+    <Version>1.0.5</Version>
     <Product>Plumbyr</Product>
     <AssemblyTitle>Plumbyr</AssemblyTitle>
     <Description>Plumbing Linked Universal Maintenance &amp; Binary Yield Reclaimer</Description>
@@ -40,6 +41,11 @@
     <Compile Include="SleepService.fs" />
     <Compile Include="SleepPlatform.fs" />
     <Compile Include="SleepView.fs" />
+    <Compile Include="PageKit.fs" />
+    <Compile Include="WindowsLeftoversView.fs" />
+    <Compile Include="VirtualDisksView.fs" />
+    <Compile Include="InstalledAppsView.fs" />
+    <Compile Include="StartupView.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -84,6 +90,11 @@
     <PackageReference Include="System.Diagnostics.EventLog" Version="10.0.7" />
     <PackageReference Include="Tmds.DBus.Protocol" Version="0.94.1" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Tidy's retained C# engine (MIT), called in-process: see Tidy/README.md. -->
+    <ProjectReference Include="Tidy\Tidy.Core.csproj" />
   </ItemGroup>
 
 </Project>

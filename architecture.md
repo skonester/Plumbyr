@@ -30,7 +30,7 @@ The app manifest requires administrator access. Published builds include the .NE
 
 ## Application structure
 
-The desktop shell uses Avalonia with Synthora controls. The project targets `net10.0-windows`; its package references include Avalonia 12.1.2, Synthora, AvaloniaEdit, Serilog, ByteSize, FSharp.Json, System.Management, System.Diagnostics.EventLog, and Vortice.DXGI. Exact dependency versions live in [Plumbyr.fsproj](plumbyr/Plumbyr.fsproj).
+The desktop shell uses Avalonia with Synthora controls. The project targets `net10.0-windows10.0.26100.0`, with Windows 10 version 2004 (build 19041) as its minimum supported version; the Windows SDK target supplies the WinRT package manager that removes Store apps. It references the C# `Tidy.Core` library in [plumbyr/Tidy](plumbyr/Tidy/README.md), and its package references include Avalonia 12.1.2, Synthora, AvaloniaEdit, Serilog, ByteSize, FSharp.Json, System.Management, System.Diagnostics.EventLog, and Vortice.DXGI. Exact dependency versions live in [Plumbyr.fsproj](plumbyr/Plumbyr.fsproj).
 
 | Component | Responsibility |
 | --- | --- |
@@ -44,6 +44,8 @@ The desktop shell uses Avalonia with Synthora controls. The project targets `net
 | `DriverScanner`, `DriverService`, `DriversView` | Inspect drivers, use Windows Update, export backups, install local INF packages, and request restore points. |
 | `OptimizeService`, `OptimizeView` | Present and apply selected Windows settings and debloat actions. |
 | `SleepController`, `SleepPlatform`, `SleepView` | Manage monitoring, countdowns, Windows power integration, diagnostic tools, and sleep settings. |
+| `StartupView`, `InstalledAppsView`, `VirtualDisksView`, `WindowsLeftoversView`, `PageKit` | Startup, Installed apps, WSL & Docker, and Windows leftovers pages, with their shared row, grid, status, threading, and dialog helpers. |
+| `Tidy/` (`Tidy.Core`) | Retained C# engine behind those pages, called in-process: startup scanning and switches, app scanning and removal, VHDX measurement and compaction, and Disk Cleanup handlers. |
 | `ActivityLog`, `CleaningHistory` | Record activity and cleanup session statistics. |
 
 Startup initializes the embedded payload before loading rules or displaying the application. Cleanup rules become `CleanTarget` values; `ScanEngine.AnalyzeTargets()` produces size/count results for review. Selected cleanup runs through `ScanEngine.CleanTargets()`, with session statistics saved through `CleaningHistory`.
@@ -71,6 +73,7 @@ plumbyr/             F# application, assets, and publish profile
 plumbyr/Kudu/        Node worker and retained Kudu source
 plumbyr/Goodnight/   Bundled sleep/health/recovery helpers and QuickOff notice
 plumbyr/Reclaim/     Retained MIT recovery engine, Windows worker, and fixtures
+plumbyr/Tidy/        Retained MIT C# engine for the startup, apps, WSL & Docker, and leftovers pages
 win32rules/          Embedded JSON cleaning rules
 scripts/            Publish script and checksum-pinned Node preparation
 installer/          Inno Setup installer definition
@@ -124,6 +127,20 @@ Driver tools scan installed drivers, export a CSV inventory, check driver update
 The optimization service is an F# port of Swept's Windows 10/11 tweaks. Options cover telemetry, advertising, background applications, Game DVR, power plans, built-in application debloat, and related settings. It uses registry values and stock Windows tools.
 
 The UI requests a restore point first by default. If creating one fails, the app logs the failure and continues; a restore point is not guaranteed. Review selected changes and their results in Command Center.
+
+### Startup, installed apps, WSL & Docker, and Windows leftovers
+
+These pages run on the retained `Tidy.Core` engine. Plumbyr already runs as administrator, so the pages call the engine directly instead of through Tidy's elevated helper. Each page lists what it found before anything changes. Startup, Installed apps, and WSL & Docker scan when first opened; Windows leftovers measures only on request. Each page exposes its Windows calls as a backend record that tests replace.
+
+**Startup** lists Run keys, Startup folders, Store app startup tasks, and scheduled tasks that run at sign-in, which Task Manager leaves out. Items that are running are sampled for memory and CPU for five seconds; the numbers describe current use and promise no speed-up. **Check sign-in** reads the records Windows keeps under `System32\wdi\LogFiles\StartupInfo`: each program's CPU time and disk reads in the first minutes after the last sign-in, the data behind Task Manager's startup impact rating. Turning an item off or on flips the switch Windows already has for it, so nothing is deleted and Task Manager, Settings, or Task Scheduler can undo the change. A refused switch returns the item to its previous state and logs the reason.
+
+**Installed apps** lists Store apps and the programs in Settings > Apps, leaving out runtimes, drivers, codecs, and Store components. It marks preinstalled extras from Tidy's catalog and apps not opened in 90 days, using the launch history Explorer keeps for Start, the taskbar, and File Explorer (UserAssist). When Windows' launch tracking is off, the page says unused apps can't be identified. Nothing is selected until the user selects apps or uses **Select safe extras**. After confirmation, apps are removed one at a time. Store apps are removed for the current account through the package manager; desktop programs run their own uninstaller, the one Settings > Apps opens. Uninstalled apps can't go to the Recycle Bin. **Stop after current** and Close wait for the running uninstaller. Removed rows stay marked until the next scan; failed rows keep their selection and show the reason.
+
+**WSL & Docker** finds the disk images of WSL distros and Docker Desktop and reads each VHDX block allocation table to show what compacting gives back, without starting or stopping anything. Compaction names the running distros in its confirmation. If Docker Desktop is running, a selected Docker disk is trimmed first so its free blocks can be returned, then Docker Desktop is stopped. WSL is then shut down, and each disk is compacted through Windows' virtual disk API. Data inside the disks does not change. Close waits for compaction; results are saved to cleanup history and the disks are scanned again.
+
+**Windows leftovers** offers 11 of Windows' Disk Cleanup handlers on the system drive: Windows Update Cleanup, Delivery Optimization files, the previous version of Windows, setup and upgrade leftovers, logs, crash dumps, and old driver packages. **Check sizes** asks each handler what it would free; Windows Update Cleanup can take several minutes. Only items with something to remove can be selected. After confirmation, each selected handler removes its own files, as Disk Cleanup and Storage Sense run it; Plumbyr passes the handlers no paths. Removed files can't go to the Recycle Bin. Handlers run on single-threaded apartment threads, which these COM objects expect. Stop finishes the current handler first; Close waits only while cleaning. Results are saved to cleanup history.
+
+[The integration notes](plumbyr/Tidy/README.md) list what was retained and changed. winget app updates and Tidy's other features are not included.
 
 ### Sleep controls and reports
 
@@ -182,6 +199,15 @@ dotnet run --project tests/RecoverySmoke/RecoverySmoke.fsproj -c Release
 
 The retained engine tests exercise allocation maps, fragmented/deleted files, corruption, read-only aligned reads, independent cursors, previews, no-clobber exports, incomplete extent lists, pinned source disks, and same-physical-disk rejection. The F# smoke check uses the actual embedded worker with synthetic images, including a formatted ext4 deletion fixture. It verifies byte-exact exports, source hashes, unsupported-map errors, native source/image selection, filtering, persistent selection, previews, cancellation, and closing during recovery. It also exports/previews during a running scan, forcibly terminates a private fixture worker, verifies pending requests fail, restarts and rescans, and checks that the UI clears stale results. A separate controlled protocol fixture streams 5,000 new candidates while checking visible row identity, selection, keyboard focus, scroll position, sorted insertion, and status updates. No host drive is scanned or written. Source discovery and destination classification only query host drive metadata. Rendered pages are saved as `.build/recovery-*.png` at two widths. Live raw-device access, USB removal, and real NTFS/FAT/exFAT recovery still require the disposable-drive validation described in [the integration notes](plumbyr/Reclaim/README.md).
 
+### Startup, installed apps, WSL & Docker, and Windows leftovers
+
+```powershell
+dotnet run --project tests/TidyCore/Tidy.Core.Tests.csproj -c Release
+dotnet run --project tests/TidyPagesSmoke/TidyPagesSmoke.fsproj -c Release
+```
+
+The retained Tidy engine tests use fake user profiles and test disk images. They cover startup discovery across Run keys, Startup folders, Store app manifests, and sign-in tasks; Windows' own startup switches; sign-in records and running-program measurement; preinstalled-app matching and launch history; and WSL/Docker disk discovery, VHDX measurement, the trim, stop, and shutdown order before compaction, and refusals when Docker or WSL won't let go. One test measures the real Delivery Optimization handler and is skipped where that handler has nothing to measure. The headless page check replaces each page's backend and changes nothing on the host. It verifies sorting, filters, Windows' own startup switches and refused switches, sign-in matching, nothing preselected, confirmations, one-at-a-time removal and failures, compaction only of disks worth compacting, size checks before selection, and Disk Cleanup handlers on STA threads. Rendered pages are saved as `.build/tidy-*.png`.
+
 ### Browser bridge and portable executable
 
 After publishing:
@@ -211,8 +237,8 @@ The portable check copies only the EXE into a fresh fixture directory, clears PA
 Trigger a release by pushing a version tag or running **Release** from the Actions tab:
 
 ```powershell
-git tag v1.0.4
-git push origin v1.0.4
+git tag v1.0.5
+git push origin v1.0.5
 ```
 
 The installer definition is [installer/Plumbyr.iss](installer/Plumbyr.iss). JavaScript actions in the workflow declare Node 24; this action runtime is separate from the application runtime pinned in `scripts/node-runtime.json`. Build steps use Windows PowerShell where needed to avoid inheriting PowerShell 7 module paths into Windows PowerShell helpers.
@@ -227,5 +253,6 @@ Plumbyr distributions are licensed under [GPLv3](LICENSE), with original Plumbyr
 - **Swept:** `OptimizeService.fs` adapts `cleaner_optimize.py` from [Swept](https://github.com/vladcodex/swept), MIT, copyright 2026 vladcodex. The notice is preserved at the top of [OptimizeService.fs](plumbyr/OptimizeService.fs).
 - **Roomy:** `SpaceScanner` and `SpaceMapView` adapt Roomy's `SpaceScanner` and `SpaceMapVM`, MIT, copyright 2026 krezio. The notice is preserved in [SpaceScanner.fs](plumbyr/SpaceScanner.fs) and embedded in the assembly.
 - **Reclaim:** the Windows recovery engine and project-owned fixtures are retained from Reclaim 0.2.4, MIT, copyright 2026 Reclaim contributors. [Provenance and changes](plumbyr/Reclaim/README.md); [license](plumbyr/Reclaim/LICENSE), also embedded in the payload. Sources and Recovered files are implemented in F#/Avalonia.
+- **Tidy:** the engine behind Startup, Installed apps, WSL & Docker, and Windows leftovers is retained as the C# `Tidy.Core` library from a 2026-12-17 snapshot of [Tidy](https://github.com/baala3/tidy), MIT, copyright 2026 Bala (baala3). Tidy credits [Purge for Mac](https://github.com/jithin-sabu/purge-app), MIT, copyright 2026 Jithin Sabu, for parts of its code. [Provenance and changes](plumbyr/Tidy/README.md); [license](plumbyr/Tidy/LICENSE) and [notices](plumbyr/Tidy/THIRD-PARTY-NOTICES.md), both embedded in `Tidy.Core.dll`. The pages are implemented in F#/Avalonia.
 - **Goodnight and QuickOff:** helper provenance and integration notes are in [plumbyr/Goodnight/README.md](plumbyr/Goodnight/README.md). QuickOff's MIT notice is in [QuickOff-LICENSE.txt](plumbyr/Goodnight/QuickOff-LICENSE.txt) and embedded with the helpers.
 - **Node:** the license and dependency notices are embedded from the checksum-verified official archive prepared by `Prepare-Node.ps1`.

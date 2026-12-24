@@ -1,4 +1,4 @@
-#r "../plumbyr/bin/Release/net10.0-windows/win-x64/Plumbyr.dll"
+#r "../plumbyr/bin/Release/net10.0-windows10.0.26100.0/win-x64/Plumbyr.dll"
 
 open System
 open System.IO

@@ -59,6 +59,10 @@ type NavKey =
     | NavSpaceMap
     | NavRecoverySources
     | NavRecoveredFiles
+    | NavWindowsLeftovers
+    | NavVirtualDisks
+    | NavInstalledApps
+    | NavStartup
     | NavDrivers
     | NavOptimize
     | NavSleep
@@ -94,6 +98,10 @@ type MainWindow() as this =
     let GAME_SVG ="M21 6H3c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-10 7H8v3H6v-3H3v-2h3V8h2v3h3v2zm4.5 2c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm4-3c-.83 0-1.5-.67-1.5-1.5S18.67 9 19.5 9s1.5.67 1.5 1.5-.67 1.5-1.5 1.5z"
     let DRIVER_SVG = "M22.7 19l-9.1-9.1c.9-2.3.4-5-1.5-6.9-2-2-5-2.4-7.4-1.3L9 6 6 9 1.6 4.7C.4 7.1.9 10.1 2.9 12.1c1.9 1.9 4.6 2.4 6.9 1.5l9.1 9.1c.4.4 1 .4 1.4 0l2.3-2.3c.5-.4.5-1.1.1-1.4z"
     let OPTIMIZE_SVG = "M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"
+    let LEFTOVERS_SVG = "M21 10.12h-6.78l2.74-2.82c-2.73-2.7-7.15-2.8-9.88-.1-2.73 2.71-2.73 7.08 0 9.79s7.15 2.71 9.88 0C18.32 15.65 19 14.08 19 12.1h2c0 1.98-.88 4.55-2.64 6.29-3.51 3.48-9.21 3.48-12.72 0-3.5-3.47-3.53-9.11-.02-12.58s9.14-3.47 12.65 0L21 3v7.12z"
+    let VIRTUAL_DISKS_SVG = "M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"
+    let INSTALLED_APPS_SVG = "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"
+    let STARTUP_SVG = "M13 3h-2v10h2V3zm4.83 2.17l-1.42 1.42C17.99 7.86 19 9.81 19 12c0 3.87-3.13 7-7 7s-7-3.13-7-7c0-2.19 1.01-4.14 2.58-5.42L6.17 5.17C4.23 6.82 3 9.26 3 12c0 4.97 4.03 9 9 9s9-4.03 9-9c0-2.74-1.23-5.18-3.17-6.83z"
 
     let mutable currentCategory: CleanCategory option = None
     let categoryTitle = TextBlock(FontSize = 28.0, FontWeight = FontWeight.Black)
@@ -430,6 +438,19 @@ type MainWindow() as this =
         this.Closing.Add(fun args -> if not (driversView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
         this.Closed.Add(fun _ -> (driversView :> IDisposable).Dispose())
         let optimizeView = new OptimizeView(writeToLog)
+        // Pages built on Tidy's retained engine (plumbyr/Tidy). Each waits for a running
+        // uninstall, compaction or Windows cleanup step before the window closes.
+        let windowsLeftoversView = new WindowsLeftoversView(writeToLog)
+        this.Closing.Add(fun args -> if not (windowsLeftoversView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
+        this.Closed.Add(fun _ -> (windowsLeftoversView :> IDisposable).Dispose())
+        let virtualDisksView = new VirtualDisksView(writeToLog)
+        this.Closing.Add(fun args -> if not (virtualDisksView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
+        this.Closed.Add(fun _ -> (virtualDisksView :> IDisposable).Dispose())
+        let installedAppsView = new InstalledAppsView(writeToLog)
+        this.Closing.Add(fun args -> if not (installedAppsView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
+        this.Closed.Add(fun _ -> (installedAppsView :> IDisposable).Dispose())
+        let startupView = new StartupView(writeToLog)
+        this.Closed.Add(fun _ -> (startupView :> IDisposable).Dispose())
         let sleepPlatform = SleepPlatform.WindowsSleepPlatform(writeToLog) :> ISleepPlatform
         let sleepController = new SleepController(sleepPlatform, writeToLog)
         let sleepView = new SleepView(sleepController, writeToLog, Path.Combine(AppFiles.dataDirectory(), "sleep-settings.json"))
@@ -454,6 +475,10 @@ type MainWindow() as this =
         let appsItem    = makeNavItem "Applications" APPS_SVG cleanerView (NavCleaner ApplicationCache)
         let privacyItem = makeNavItem "Privacy Data" PRIVACY_SVG cleanerView (NavCleaner PrivacyData)
         let gameItem    = makeNavItem "Gaming & GPU" GAME_SVG cleanerView (NavCleaner GamingCache)
+        let leftoversItem = makeNavItem "Windows leftovers" LEFTOVERS_SVG (windowsLeftoversView :> Control) NavWindowsLeftovers
+        let virtualDisksItem = makeNavItem "WSL & Docker" VIRTUAL_DISKS_SVG (virtualDisksView :> Control) NavVirtualDisks
+        let installedAppsItem = makeNavItem "Installed apps" INSTALLED_APPS_SVG (installedAppsView :> Control) NavInstalledApps
+        let startupItem = makeNavItem "Startup" STARTUP_SVG (startupView :> Control) NavStartup
         let driverItem  = makeNavItem "Drivers" DRIVER_SVG (driversView :> Control) NavDrivers
         let optimizeItem = makeNavItem "Optimize" OPTIMIZE_SVG (optimizeView :> Control) NavOptimize
         let sleepItem = makeNavItem "Sleep" HIST_SVG (sleepView :> Control) NavSleep
@@ -471,6 +496,10 @@ type MainWindow() as this =
         treeMenu.Items.Add(appsItem) |> ignore
         treeMenu.Items.Add(privacyItem) |> ignore
         treeMenu.Items.Add(gameItem) |> ignore
+        treeMenu.Items.Add(leftoversItem) |> ignore
+        treeMenu.Items.Add(virtualDisksItem) |> ignore
+        treeMenu.Items.Add(installedAppsItem) |> ignore
+        treeMenu.Items.Add(startupItem) |> ignore
         treeMenu.Items.Add(driverItem) |> ignore
         treeMenu.Items.Add(optimizeItem) |> ignore
         treeMenu.Items.Add(sleepItem) |> ignore
@@ -570,6 +599,25 @@ type MainWindow() as this =
                     | NavRecoveredFiles ->
                         currentCategory <- None
                         categoryTitle.Text <- "RECOVERED FILES"
+                    | NavWindowsLeftovers ->
+                        currentCategory <- None
+                        categoryTitle.Text <- "WINDOWS LEFTOVERS"
+                        writeToLog "Switching to Windows leftovers..."
+                    | NavVirtualDisks ->
+                        currentCategory <- None
+                        categoryTitle.Text <- "WSL & DOCKER"
+                        writeToLog "Switching to WSL & Docker..."
+                        virtualDisksView.ScanIfNeeded()
+                    | NavInstalledApps ->
+                        currentCategory <- None
+                        categoryTitle.Text <- "INSTALLED APPS"
+                        writeToLog "Switching to Installed apps..."
+                        installedAppsView.ScanIfNeeded()
+                    | NavStartup ->
+                        currentCategory <- None
+                        categoryTitle.Text <- "STARTUP"
+                        writeToLog "Switching to Startup..."
+                        startupView.ScanIfNeeded()
                     | NavDrivers ->
                         currentCategory <- None
                         categoryTitle.Text <- "DRIVERS"
@@ -665,6 +713,10 @@ type MainWindow() as this =
                 writeToLog "  drivers            - Open Driver Management & Updates view"
                 writeToLog "  optimize           - Open Windows Optimization view"
                 writeToLog "  clean              - Open System Cleanup view"
+                writeToLog "  leftovers          - Open Windows leftovers (Disk Cleanup handlers)"
+                writeToLog "  wsl / docker       - Open WSL & Docker disk compaction"
+                writeToLog "  apps / uninstall   - Open Installed apps"
+                writeToLog "  startup            - Open Startup apps and sign-in tasks"
                 writeToLog "  dashboard          - Return to System Overview dashboard"
                 writeToLog "  export             - Export terminal logs to a text file"
                 writeToLog "  clear / cls        - Clear the terminal screen"
@@ -725,6 +777,18 @@ type MainWindow() as this =
                 elif lower = "sleep" || lower = "goodnight" then
                     writeToLog "> sleep"
                     selectNav sleepItem
+                elif lower = "startup" then
+                    writeToLog "> startup"
+                    selectNav startupItem
+                elif lower = "apps" || lower = "uninstall" then
+                    writeToLog "> apps"
+                    selectNav installedAppsItem
+                elif lower = "wsl" || lower = "docker" then
+                    writeToLog "> wsl"
+                    selectNav virtualDisksItem
+                elif lower = "leftovers" then
+                    writeToLog "> leftovers"
+                    selectNav leftoversItem
                 elif lower = "export" then
                     writeToLog "> export"
                     runExportHistory()

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <RootNamespace>Tidy.Core</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Catalog\catalog.json" LogicalName="Tidy.Core.catalog.json" />
+    <EmbeddedResource Include="Apps\apps.json" LogicalName="Tidy.Core.apps.json" />
+    <EmbeddedResource Include="Startup\startup.json" LogicalName="Tidy.Core.startup.json" />
+    <!-- MIT notices travel with every copy of the compiled engine. -->
+    <EmbeddedResource Include="LICENSE" LogicalName="Tidy.Core.LICENSE" />
+    <EmbeddedResource Include="THIRD-PARTY-NOTICES.md" LogicalName="Tidy.Core.THIRD-PARTY-NOTICES.md" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tidy.Core.Tests" />
+  </ItemGroup>
+</Project>

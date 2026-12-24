@@ -1,0 +1,205 @@
+{
+  "never": [
+    "SecurityHealthSystray.exe",
+    "MSASCuiL.exe",
+    "ctfmon.exe",
+    "RtkAudUService64.exe",
+    "RAVBg64.exe",
+    "RAVCpl64.exe",
+    "SynTPEnh.exe",
+    "ETDCtrl.exe",
+    "WacomHost.exe",
+    "Wacom_TabletUser.exe",
+    "WeaselServer.exe",
+    "GoogleIMEJaRenderer.exe",
+    "SogouCloud.exe",
+    "AvastUI.exe",
+    "avgui.exe",
+    "bdagent.exe",
+    "egui.exe",
+    "avp.exe",
+    "mbamtray.exe",
+    "McUICnt.exe",
+    "NortonUI.exe",
+    "SophosTray.exe"
+  ],
+  "known": [
+    {
+      "match": ["steam.exe"],
+      "name": "Steam",
+      "tier": "safe",
+      "explanation": "Opens Steam at sign-in so games update in the background. Steam updates them when you open it instead."
+    },
+    {
+      "match": ["EpicGamesLauncher.exe"],
+      "name": "Epic Games Launcher",
+      "tier": "safe",
+      "explanation": "Opens the Epic Games Launcher at sign-in. It updates your games when you open it instead."
+    },
+    {
+      "match": ["Battle.net.exe", "Battle.net Launcher.exe"],
+      "name": "Battle.net",
+      "tier": "safe",
+      "explanation": "Opens Battle.net at sign-in. It updates your games when you open it instead."
+    },
+    {
+      "match": ["EADesktop.exe"],
+      "name": "EA app",
+      "tier": "safe",
+      "explanation": "Opens the EA app at sign-in. It updates your games when you open it instead."
+    },
+    {
+      "match": ["upc.exe"],
+      "name": "Ubisoft Connect",
+      "tier": "safe",
+      "explanation": "Opens Ubisoft Connect at sign-in. It updates your games when you open it instead."
+    },
+    {
+      "match": ["GalaxyClient.exe"],
+      "name": "GOG Galaxy",
+      "tier": "safe",
+      "explanation": "Opens GOG Galaxy at sign-in. It updates your games when you open it instead."
+    },
+    {
+      "match": ["msedge.exe", "MicrosoftEdgeAutoLaunch_"],
+      "name": "Microsoft Edge",
+      "tier": "safe",
+      "explanation": "Starts Edge in the background at sign-in so it opens a little faster. Edge opens normally without it."
+    },
+    {
+      "match": ["firefox.exe"],
+      "name": "Firefox",
+      "tier": "safe",
+      "explanation": "Opens Firefox at sign-in. It opens normally from Start or the taskbar without it."
+    },
+    {
+      "match": ["chrome.exe"],
+      "name": "Google Chrome",
+      "tier": "safe",
+      "explanation": "Opens Chrome at sign-in. It opens normally from Start or the taskbar without it."
+    },
+    {
+      "match": ["Spotify.exe"],
+      "name": "Spotify",
+      "tier": "safe",
+      "explanation": "Opens Spotify at sign-in. It opens normally from Start when you want music."
+    },
+    {
+      "match": ["Zoom.exe"],
+      "name": "Zoom",
+      "tier": "safe",
+      "explanation": "Opens Zoom at sign-in. Joining a meeting from a link still opens it."
+    },
+    {
+      "match": ["iTunesHelper.exe"],
+      "name": "iTunes Helper",
+      "tier": "safe",
+      "explanation": "Opens iTunes when you plug in an iPhone or iPad. iTunes still finds the device when you open it yourself."
+    },
+    {
+      "match": ["AdobeCollabSync.exe"],
+      "name": "Acrobat Synchronizer",
+      "tier": "safe",
+      "explanation": "Syncs Acrobat's shared reviews and cloud documents in the background. Acrobat syncs them when you open it."
+    },
+    {
+      "match": ["LogiLDA.dll", "Logitech Download Assistant"],
+      "name": "Logitech Download Assistant",
+      "tier": "safe",
+      "explanation": "Checks for new Logitech software at sign-in. Your mouse and keyboard work without it."
+    },
+    {
+      "match": ["StartTerminalOnLoginTask"],
+      "name": "Windows Terminal",
+      "tier": "safe",
+      "explanation": "Opens Windows Terminal at sign-in. It opens normally from Start without it."
+    },
+    {
+      "match": ["Docker Desktop.exe"],
+      "name": "Docker Desktop",
+      "tier": "medium",
+      "explanation": "Starts Docker's engine, so containers and docker commands work. Without it, open Docker Desktop before you use them."
+    },
+    {
+      "match": ["OneDrive.exe"],
+      "name": "OneDrive",
+      "tier": "medium",
+      "explanation": "Keeps your files syncing. Files you change won't back up, and files only in OneDrive won't open, until you open OneDrive."
+    },
+    {
+      "match": ["Dropbox.exe"],
+      "name": "Dropbox",
+      "tier": "medium",
+      "explanation": "Keeps your files syncing. Files you change won't back up until you open Dropbox."
+    },
+    {
+      "match": ["GoogleDriveFS.exe"],
+      "name": "Google Drive",
+      "tier": "medium",
+      "explanation": "Keeps your files syncing and shows the Google Drive folder. Neither works until you open Google Drive."
+    },
+    {
+      "match": ["ms-teams.exe", "Teams.exe", "MSTeams"],
+      "name": "Microsoft Teams",
+      "tier": "medium",
+      "explanation": "You won't get calls or messages on this PC until you open Teams."
+    },
+    {
+      "match": ["slack.exe"],
+      "name": "Slack",
+      "tier": "medium",
+      "explanation": "You won't get messages on this PC until you open Slack."
+    },
+    {
+      "match": ["Discord.exe", "Discord"],
+      "name": "Discord",
+      "tier": "medium",
+      "explanation": "You won't get messages or calls on this PC until you open Discord."
+    },
+    {
+      "match": ["Telegram.exe"],
+      "name": "Telegram",
+      "tier": "medium",
+      "explanation": "You won't get messages on this PC until you open Telegram."
+    },
+    {
+      "match": ["5319275A.WhatsAppDesktop"],
+      "name": "WhatsApp",
+      "tier": "medium",
+      "explanation": "You won't get messages or calls on this PC until you open WhatsApp."
+    },
+    {
+      "match": ["Microsoft.YourPhone"],
+      "name": "Phone Link",
+      "tier": "medium",
+      "explanation": "Shows your phone's notifications and messages on this PC. They don't arrive until you open Phone Link."
+    },
+    {
+      "match": ["1Password.exe", "Bitwarden.exe", "KeePassXC.exe"],
+      "tier": "medium",
+      "explanation": "Your password manager fills in sign-ins and unlocks with Windows Hello only while it's running."
+    },
+    {
+      "match": ["PowerToys.exe"],
+      "name": "PowerToys",
+      "tier": "medium",
+      "explanation": "PowerToys' shortcuts and tools work only while it's running."
+    },
+    {
+      "match": ["lghub.exe", "lghub_agent.exe", "logioptionsplus_agent.exe", "LogiOptions.exe"],
+      "tier": "medium",
+      "explanation": "Applies the buttons, lighting and settings you set up for Logitech devices. They fall back to defaults while it isn't running."
+    },
+    {
+      "match": ["RazerCentralService.exe", "Razer Synapse 3.exe", "RazerAppEngine.exe"],
+      "tier": "medium",
+      "explanation": "Applies the buttons, lighting and settings you set up for Razer devices. They fall back to defaults while it isn't running."
+    },
+    {
+      "match": ["iCUE.exe", "iCUE Launcher.exe"],
+      "name": "Corsair iCUE",
+      "tier": "medium",
+      "explanation": "Applies your lighting and fan settings for Corsair devices. They fall back to defaults while it isn't running."
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+<Project>
+  <!-- The retained Tidy tests build under the same strict settings as the engine they test. -->
+  <Import Project="..\..\plumbyr\Tidy\Directory.Build.props" />
+</Project>
