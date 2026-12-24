@@ -43,6 +43,7 @@ module RuleLoader =
         | "gpu-cache" -> GamingCache
         | "steam" -> GamingCache
         | "databases" -> PrivacyData
+        | "devtools" -> DevelopmentTools
         | "misc" -> UserTemporary
         | _ -> ApplicationCache
 
@@ -59,6 +60,8 @@ module RuleLoader =
                 Description = valueOr "" target.description
                 NeedsAdmin = valueOr false target.needsAdmin
                 SourceFile = fileName
+                CheckFirst = false
+                CloseFirst = None
             }
         | None -> None
 
@@ -66,6 +69,17 @@ module RuleLoader =
         let name = valueOr "Unknown" app.name
         let desc = valueOr "" app.description
         let childSubdir = valueOr "" app.childSubdir
+        let checkFirst = valueOr false app.checkFirst
+        let closeFirst =
+            app.closeFirst
+            |> Option.bind (fun close ->
+                let processes =
+                    close.processes
+                    |> Option.defaultValue [||]
+                    |> Array.filter (String.IsNullOrWhiteSpace >> not)
+                    |> Array.toList
+                if processes.IsEmpty then None
+                else Some { App = valueOr name close.app; Processes = processes })
 
         app.paths
         |> Option.defaultValue [||]
@@ -86,6 +100,8 @@ module RuleLoader =
                     Description = desc
                     NeedsAdmin = false
                     SourceFile = fileName
+                    CheckFirst = checkFirst
+                    CloseFirst = closeFirst
                 })
         |> Array.toList
 
@@ -118,6 +134,8 @@ module RuleLoader =
                         Description = "Browser cache, code cache, GPU cache, and service worker storage"
                         NeedsAdmin = false
                         SourceFile = fileName
+                        CheckFirst = false
+                        CloseFirst = None
                     })
             | None -> ()
 
@@ -135,6 +153,8 @@ module RuleLoader =
                         Description = "Firefox-family profile cache"
                         NeedsAdmin = false
                         SourceFile = fileName
+                        CheckFirst = false
+                        CloseFirst = None
                     })
             else
                 targets.Add({
@@ -147,6 +167,8 @@ module RuleLoader =
                     Description = "Firefox-family profile cache"
                     NeedsAdmin = false
                     SourceFile = fileName
+                    CheckFirst = false
+                    CloseFirst = None
                 })
 
         match rules.firefox |> Option.bind (fun firefox -> nonEmpty firefox.cache) with
@@ -184,6 +206,8 @@ module RuleLoader =
                     Description = "Per-game redistributable installers and setup folders; games keep their main files"
                     NeedsAdmin = false
                     SourceFile = fileName
+                    CheckFirst = false
+                    CloseFirst = None
                 }))
         |> Array.toList
 
@@ -235,6 +259,8 @@ module RuleLoader =
                         Description = valueOr "" target.description
                         NeedsAdmin = false
                         SourceFile = fileName
+                        CheckFirst = false
+                        CloseFirst = None
                     }))
         |> Array.toList
 

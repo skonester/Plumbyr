@@ -82,13 +82,15 @@ dist/               Generated release artifacts (ignored)
 .build/             Download cache and verification output (ignored)
 ```
 
-To extend cleanup coverage, edit or add JSON files in `win32rules/` and rebuild. The app loads embedded rules, rather than rules from its working directory. New behavior can also hook `ScanEngine` events or extend `KuduBridge` settings.
+To extend cleanup coverage, edit or add JSON files in `win32rules/` and rebuild. The app loads embedded rules, rather than rules from its working directory. An app rule can set `checkFirst` so its group is never preselected, and `closeFirst` (an app name and its process names) so the group is skipped while that app runs. New behavior can also hook `ScanEngine` events or extend `KuduBridge` settings.
 
 ## Feature behavior
 
 ### Cleanup and browser analysis
 
-Rule-based cleanup groups JSON targets into system, application, browser, gaming/GPU, and privacy categories. The UI presents analysis results before selected cleanup actions. Privacy data is opt-in because removing cookies, history, or application state can sign users out.
+Rule-based cleanup groups JSON targets into system, application, developer tool, browser, gaming/GPU, and privacy categories. **Analyze** measures every group on a page, ticked or not. The reclaimable total and **Clean selected** cover only the ticked groups, which are deleted permanently after confirmation. Privacy data is opt-in because removing cookies, history, or application state can sign users out. The scanner never follows a junction or symbolic link inside a rule path. A rule path that is itself a junction, such as a cache moved to another drive, is emptied but kept.
+
+**Developer tools** ([devtools.json](win32rules/devtools.json)) covers 38 package, build, test-browser, and editor caches, including npm, pnpm, Yarn, Bun, Deno, NuGet, Gradle, Maven, Cargo, Go, pip, uv, Conda, Playwright, VS Code, and JetBrains IDEs. Paths and notes are adapted from Tidy's cleanup catalog. Ten groups are marked **Check first** and are never preselected, because cleaning them costs a long re-download, a rebuild, or a re-index: NuGet packages, Gradle, Maven, Ivy, Conda, Playwright, Puppeteer, Cypress, JetBrains IDEs, and Android Studio. The confirmation lists any of them that are ticked. Editor and IDE caches are skipped while their editor runs; the confirmation names them and Command Center logs `SKIP (OPEN)`. Settings, credentials, environments, and installed tools stored beside these caches are left alone, such as `.cargo\bin`, Android emulators and debug keys, RubyGems credentials, and the VS Code `User` folder.
 
 The **Browsers** page runs read-only cache analysis. Kudu's retained TypeScript discovers Chromium caches; the bundled Node worker measures paths, logical file bytes, and file counts. The bridge supports cancellation, timeouts, output limits, and incomplete-scan reporting. Logical bytes are not guaranteed reclaimable space. Firefox is not included in this integration. **Open cleanup rules** opens the existing browser cleanup workflow.
 
@@ -208,6 +210,14 @@ dotnet run --project tests/TidyPagesSmoke/TidyPagesSmoke.fsproj -c Release
 
 The retained Tidy engine tests use fake user profiles and test disk images. They cover startup discovery across Run keys, Startup folders, Store app manifests, and sign-in tasks; Windows' own startup switches; sign-in records and running-program measurement; preinstalled-app matching and launch history; and WSL/Docker disk discovery, VHDX measurement, the trim, stop, and shutdown order before compaction, and refusals when Docker or WSL won't let go. One test measures the real Delivery Optimization handler and is skipped where that handler has nothing to measure. The headless page check replaces each page's backend and changes nothing on the host. It verifies sorting, filters, Windows' own startup switches and refused switches, sign-in matching, nothing preselected, confirmations, one-at-a-time removal and failures, compaction only of disks worth compacting, size checks before selection, and Disk Cleanup handlers on STA threads. Rendered pages are saved as `.build/tidy-*.png`.
 
+### Cleanup rules and scanner
+
+```powershell
+dotnet run --project tests/CleanupRulesSmoke/CleanupRulesSmoke.fsproj -c Release
+```
+
+The rules check parses and loads every rule file and confirms that `devtools.json` is embedded. It verifies that Developer tools has all 31 of Tidy's dev-tool caches, the expected Check first and close-first groups, and the default selection. Every developer path must stay inside the user folder, overlap no other rule, and never reach 60 listed settings, credential, environment, and tool folders. Scanner fixtures in a temporary folder cover wildcard caches beside IDE settings, a cache moved behind a junction, a link inside a cache, and a group skipped while its app runs. Add `-- --this-pc` to list, read-only, which developer caches exist on the current PC.
+
 ### Browser bridge and portable executable
 
 After publishing:
@@ -237,8 +247,8 @@ The portable check copies only the EXE into a fresh fixture directory, clears PA
 Trigger a release by pushing a version tag or running **Release** from the Actions tab:
 
 ```powershell
-git tag v1.0.5
-git push origin v1.0.5
+git tag v1.0.6
+git push origin v1.0.6
 ```
 
 The installer definition is [installer/Plumbyr.iss](installer/Plumbyr.iss). JavaScript actions in the workflow declare Node 24; this action runtime is separate from the application runtime pinned in `scripts/node-runtime.json`. Build steps use Windows PowerShell where needed to avoid inheriting PowerShell 7 module paths into Windows PowerShell helpers.
@@ -253,6 +263,6 @@ Plumbyr distributions are licensed under [GPLv3](LICENSE), with original Plumbyr
 - **Swept:** `OptimizeService.fs` adapts `cleaner_optimize.py` from [Swept](https://github.com/vladcodex/swept), MIT, copyright 2026 vladcodex. The notice is preserved at the top of [OptimizeService.fs](plumbyr/OptimizeService.fs).
 - **Roomy:** `SpaceScanner` and `SpaceMapView` adapt Roomy's `SpaceScanner` and `SpaceMapVM`, MIT, copyright 2026 krezio. The notice is preserved in [SpaceScanner.fs](plumbyr/SpaceScanner.fs) and embedded in the assembly.
 - **Reclaim:** the Windows recovery engine and project-owned fixtures are retained from Reclaim 0.2.4, MIT, copyright 2026 Reclaim contributors. [Provenance and changes](plumbyr/Reclaim/README.md); [license](plumbyr/Reclaim/LICENSE), also embedded in the payload. Sources and Recovered files are implemented in F#/Avalonia.
-- **Tidy:** the engine behind Startup, Installed apps, WSL & Docker, and Windows leftovers is retained as the C# `Tidy.Core` library from a 2026-12-17 snapshot of [Tidy](https://github.com/baala3/tidy), MIT, copyright 2026 Bala (baala3). Tidy credits [Purge for Mac](https://github.com/jithin-sabu/purge-app), MIT, copyright 2026 Jithin Sabu, for parts of its code. [Provenance and changes](plumbyr/Tidy/README.md); [license](plumbyr/Tidy/LICENSE) and [notices](plumbyr/Tidy/THIRD-PARTY-NOTICES.md), both embedded in `Tidy.Core.dll`. The pages are implemented in F#/Avalonia.
+- **Tidy:** the engine behind Startup, Installed apps, WSL & Docker, and Windows leftovers is retained as the C# `Tidy.Core` library from a 2026-12-17 snapshot of [Tidy](https://github.com/baala3/tidy), MIT, copyright 2026 Bala (baala3). Tidy credits [Purge for Mac](https://github.com/jithin-sabu/purge-app), MIT, copyright 2026 Jithin Sabu, for parts of its code. [Provenance and changes](plumbyr/Tidy/README.md); [license](plumbyr/Tidy/LICENSE) and [notices](plumbyr/Tidy/THIRD-PARTY-NOTICES.md), both embedded in `Tidy.Core.dll`. The pages are implemented in F#/Avalonia. [win32rules/devtools.json](win32rules/devtools.json) adapts the dev-tool entries of Tidy's cleanup catalog.
 - **Goodnight and QuickOff:** helper provenance and integration notes are in [plumbyr/Goodnight/README.md](plumbyr/Goodnight/README.md). QuickOff's MIT notice is in [QuickOff-LICENSE.txt](plumbyr/Goodnight/QuickOff-LICENSE.txt) and embedded with the helpers.
 - **Node:** the license and dependency notices are embedded from the checksum-verified official archive prepared by `Prepare-Node.ps1`.

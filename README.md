@@ -17,6 +17,7 @@ Reclaim disk space, find storage hogs, and troubleshoot your PC from one app. Pr
 ## Why use Plumbyr?
 
 - **Clean with a clear picture.** Analyze temporary files and application, browser, and gaming caches. Review file counts and sizes before cleaning selected items.
+- **Clear developer caches.** Developer tools covers 38 package, build, and editor caches, from npm, NuGet, Gradle, pip, Cargo, and Go to Playwright browsers and JetBrains indexes. Caches that cost a long re-download are never preselected, and editor caches wait until the editor is closed.
 - **Find where your storage went.** Explore drives and folders in Space map, drill into the largest folders, and reveal any of the 40 biggest files in Explorer.
 - **Free the space Windows, WSL, and Docker hold on to.** Check what Windows' own Disk Cleanup can remove, such as old update files or your previous version of Windows. Compact WSL and Docker Desktop disks, which don't shrink by themselves when you delete files inside them.
 - **Recover deleted files.** Choose a drive or disk image in Sources, review found files and picture previews, then recover selected files to another drive.

@@ -102,6 +102,7 @@ type MainWindow() as this =
     let VIRTUAL_DISKS_SVG = "M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"
     let INSTALLED_APPS_SVG = "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"
     let STARTUP_SVG = "M13 3h-2v10h2V3zm4.83 2.17l-1.42 1.42C17.99 7.86 19 9.81 19 12c0 3.87-3.13 7-7 7s-7-3.13-7-7c0-2.19 1.01-4.14 2.58-5.42L6.17 5.17C4.23 6.82 3 9.26 3 12c0 4.97 4.03 9 9 9s9-4.03 9-9c0-2.74-1.23-5.18-3.17-6.83z"
+    let DEV_TOOLS_SVG = "M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"
 
     let mutable currentCategory: CleanCategory option = None
     let categoryTitle = TextBlock(FontSize = 28.0, FontWeight = FontWeight.Black)
@@ -324,7 +325,7 @@ type MainWindow() as this =
         categoryTitle.Margin <- Thickness(0.0, 0.0, 0.0, 4.0); categoryTitle.FontSize <- 32.0
         let titleStack = StackPanel(Spacing = 4.0)
         titleStack.Children.Add(categoryTitle)
-        let cleanerSub = TextBlock(Text = "Select what to analyze, review real sizes, then clean only the checked groups.", FontSize = 14.0)
+        let cleanerSub = TextBlock(Text = "Analyze measures every group here; Clean selected removes only the checked ones.", FontSize = 14.0)
         cleanerSub.Foreground <- textLow
         titleStack.Children.Add(cleanerSub)
         Grid.SetColumn(titleStack, 0)
@@ -473,6 +474,7 @@ type MainWindow() as this =
         let sysItem     = makeNavItem "System Cleanup" SYS_SVG cleanerView (NavCleaner SystemTemporary)
         let browserItem = makeNavItem "Browsers" BROWSER_SVG (browserAnalysis :> Control) NavBrowsers
         let appsItem    = makeNavItem "Applications" APPS_SVG cleanerView (NavCleaner ApplicationCache)
+        let devToolsItem = makeNavItem "Developer tools" DEV_TOOLS_SVG cleanerView (NavCleaner DevelopmentTools)
         let privacyItem = makeNavItem "Privacy Data" PRIVACY_SVG cleanerView (NavCleaner PrivacyData)
         let gameItem    = makeNavItem "Gaming & GPU" GAME_SVG cleanerView (NavCleaner GamingCache)
         let leftoversItem = makeNavItem "Windows leftovers" LEFTOVERS_SVG (windowsLeftoversView :> Control) NavWindowsLeftovers
@@ -494,6 +496,7 @@ type MainWindow() as this =
         treeMenu.Items.Add(sysItem) |> ignore
         treeMenu.Items.Add(browserItem) |> ignore
         treeMenu.Items.Add(appsItem) |> ignore
+        treeMenu.Items.Add(devToolsItem) |> ignore
         treeMenu.Items.Add(privacyItem) |> ignore
         treeMenu.Items.Add(gameItem) |> ignore
         treeMenu.Items.Add(leftoversItem) |> ignore
@@ -560,6 +563,7 @@ type MainWindow() as this =
         let categoryTitleFor = function
             | SystemTemporary -> "SYSTEM CLEANUP"
             | ApplicationCache -> "APP CLEANUP"
+            | DevelopmentTools -> "DEVELOPER TOOLS"
             | GamingCache -> "GAMING & GPU"
             | BrowserCache -> "BROWSER CLEANUP"
             | PrivacyData -> "PRIVACY DATA"
@@ -714,6 +718,7 @@ type MainWindow() as this =
                 writeToLog "  optimize           - Open Windows Optimization view"
                 writeToLog "  clean              - Open System Cleanup view"
                 writeToLog "  leftovers          - Open Windows leftovers (Disk Cleanup handlers)"
+                writeToLog "  dev / devtools     - Open Developer tools (package, build and editor caches)"
                 writeToLog "  wsl / docker       - Open WSL & Docker disk compaction"
                 writeToLog "  apps / uninstall   - Open Installed apps"
                 writeToLog "  startup            - Open Startup apps and sign-in tasks"
@@ -789,6 +794,9 @@ type MainWindow() as this =
                 elif lower = "leftovers" then
                     writeToLog "> leftovers"
                     selectNav leftoversItem
+                elif lower = "dev" || lower = "devtools" || lower = "developer" then
+                    writeToLog "> devtools"
+                    selectNav devToolsItem
                 elif lower = "export" then
                     writeToLog "> export"
                     runExportHistory()
@@ -919,16 +927,20 @@ type MainWindow() as this =
         )
 
         scanBtn.Click.Add(fun _ ->
-            actionStatusTxt.Text <- "Analyzing selected cleanup groups..."
+            actionStatusTxt.Text <- "Analyzing every group on this page..."
             writeToLog "--- STARTING CLEANER ANALYSIS ---"
-            let targets = selectedTargetsForCurrentCategory()
+            // Every group is measured, ticked or not, so "Check first" and privacy groups show
+            // their size before anyone ticks them; only the ticked ones count as reclaimable.
+            let targets = targetsForCurrentCategory()
+            let ticked = HashSet<string>(selectedGroups)
             Thread(fun () ->
                 try
                     let results = scanEngine.AnalyzeTargets(targets)
-                    let bytes = results |> List.sumBy (fun r -> r.EstimatedBytes)
-                    let files = results |> List.sumBy (fun r -> r.FileCount)
-                    let found = results |> List.filter (fun r -> r.Exists) |> List.length
-                    writeToLog (sprintf "ANALYSIS COMPLETE. Found %d rule paths, %d files, %s reclaimable." found files (formatBytes bytes))
+                    let chosen = results |> List.filter (fun r -> ticked.Contains(groupKey r.Target))
+                    let bytes = chosen |> List.sumBy (fun r -> r.EstimatedBytes)
+                    let files = chosen |> List.sumBy (fun r -> r.FileCount)
+                    let found = chosen |> List.filter (fun r -> r.Exists) |> List.length
+                    writeToLog (sprintf "ANALYSIS COMPLETE. Selected groups: %d rule paths found, %d files, %s reclaimable." found files (formatBytes bytes))
                     Dispatcher.UIThread.Post(fun () ->
                         currentScanResults <- results
                         totalFreedTxt.Text <- sprintf "RECLAIMABLE: %s" (formatBytes bytes)
@@ -948,13 +960,26 @@ type MainWindow() as this =
 
         executeBtn.Click.Add(fun _ ->
             let targets = selectedTargetsForCurrentCategory()
+            let pageTargets = targetsForCurrentCategory()
             if targets.IsEmpty then
                 actionStatusTxt.Text <- "Select at least one item to clean."
             else
+                let groups = targets |> List.distinctBy groupKey
+                let checkFirst = groups |> List.filter (fun t -> t.CheckFirst) |> List.map (fun t -> t.Name)
+                let skippedOpen =
+                    groups
+                    |> List.choose (fun t -> t.CloseFirst |> Option.filter CleanTargets.isOpen |> Option.map (fun close -> t.Name, close.App))
+                let prompt =
+                    String.concat "" [
+                        sprintf "This will permanently delete files from %d selected group(s). This cannot be undone." groups.Length
+                        if not checkFirst.IsEmpty then
+                            sprintf "\n\nCheck first: %s. Each one's note says what you'll have to download, rebuild or re-index afterwards." (String.Join(", ", checkFirst))
+                        for (name, app) in skippedOpen do
+                            sprintf "\n\n%s is open, so %s will be skipped. Close it first to include it." (CleanTargets.sentenceStart app) name ]
                 async {
                     let! result =
                         AlertDialog.ShowAsync(
-                            sprintf "This will permanently delete files from %d selected group(s). This cannot be undone." targets.Length,
+                            prompt,
                             "Confirm Cleanup",
                             DialogButton.YesNo,
                             IconType.Warning) |> Async.AwaitTask
@@ -966,8 +991,9 @@ type MainWindow() as this =
                                 scanEngine.CleanTargets(targets)
                                 scanEngine.SaveStatsToDatabase()
                                 let stats = scanEngine.GetStats()
-                                // Rescan here on the worker; it walks every rule path again.
-                                let rescanned = scanEngine.AnalyzeTargets(targets)
+                                // Rescan here on the worker; it walks every rule path on the page
+                                // again, so the groups left unticked keep showing their sizes.
+                                let rescanned = scanEngine.AnalyzeTargets(pageTargets)
                                 Dispatcher.UIThread.Post(fun () ->
                                     let freedSize = formatBytes stats.BytesFreed
                                     totalFreedTxt.Text <- sprintf "RECLAIMED: %s" freedSize
@@ -1001,10 +1027,11 @@ type MainWindow() as this =
         targetsList.Children.Clear()
         let targets = targetsForCurrentCategory()
 
-        // Privacy data (cookies, history, app state DBs) signs users out, so it's opt-in only.
+        // Privacy data (cookies, history, app state DBs) signs users out, and "Check first"
+        // groups cost a long re-download, rebuild or re-index, so both are opt-in only.
         if selectedGroups.Count = 0 then
             for target in targets do
-                if target.Category <> PrivacyData then
+                if CleanTargets.selectedByDefault target then
                     selectedGroups.Add(groupKey target) |> ignore
 
         let resultLookup =
@@ -1022,29 +1049,40 @@ type MainWindow() as this =
                 let files = results |> List.sumBy (fun r -> r.FileCount)
                 let folders = results |> List.sumBy (fun r -> r.FolderCount)
                 let exists = results |> List.exists (fun r -> r.Exists)
-                (key, first, items.Length, bytes, files, folders, exists))
-            |> List.sortBy (fun (_, target, _, _, _, _, _) -> target.Name)
+                let analyzed = Map.containsKey key resultLookup
+                (key, first, items.Length, bytes, files, folders, exists, analyzed))
+            |> List.sortBy (fun (_, target, _, _, _, _, _, _) -> target.Name)
 
         let selectedVisible =
-            groupedTargets |> List.filter (fun (key, _, _, _, _, _, _) -> selectedGroups.Contains(key)) |> List.length
+            groupedTargets |> List.filter (fun (key, _, _, _, _, _, _, _) -> selectedGroups.Contains(key)) |> List.length
         selectionTxt.Text <- sprintf "SELECTED: %d / %d" selectedVisible groupedTargets.Length
 
         let cardBg = SolidColorBrush.Parse("#121212") :> IBrush
         let textLow = Application.Current.FindResource("ThemeForegroundLowBrush") :?> IBrush
         let primary = Application.Current.FindResource("PrimaryBrush") :?> IBrush
+        let warning = Application.Current.FindResource("WarningBrush") :?> IBrush
 
-        for (key, t, pathCount, bytes, files, folders, exists) in groupedTargets do
+        for (key, t, pathCount, bytes, files, folders, exists, analyzed) in groupedTargets do
             let card = Border(Background = cardBg, CornerRadius = CornerRadius(8.0), Margin = Thickness(0.0, 0.0, 0.0, 6.0), Padding = Thickness(14.0, 10.0))
             let row = Grid(ColumnDefinitions = ColumnDefinitions("*,110,110"))
 
             let cb = CheckBox(IsChecked = Nullable<bool>(selectedGroups.Contains(key)), VerticalAlignment = VerticalAlignment.Center)
             let nameStack = StackPanel(Spacing = 3.0, Margin = Thickness(10.0, 0.0, 0.0, 0.0))
             let title = TextBlock(Text = t.Name, FontWeight = FontWeight.Bold, FontSize = 14.0)
-            nameStack.Children.Add(title)
+            if t.CheckFirst then
+                let titleRow = StackPanel(Orientation = Orientation.Horizontal, Spacing = 8.0)
+                let badge = TextBlock(Text = "CHECK FIRST", FontWeight = FontWeight.Bold, FontSize = 10.0, Foreground = warning, VerticalAlignment = VerticalAlignment.Center)
+                titleRow.Children.AddRange [title :> Control; badge]
+                nameStack.Children.Add(titleRow)
+            else
+                nameStack.Children.Add(title)
             let detail =
-                let source = t.SourceFile.Replace(".json", "")
-                let status = if currentScanResults.IsEmpty then "Not analyzed" elif exists then "Found" else "Not found"
-                sprintf "%s | %s | %d rule paths" (CleanTargets.getCategoryName t.Category) status pathCount
+                let status = if not analyzed then "Not analyzed" elif exists then "Found" else "Not found"
+                let closeFirst =
+                    match t.CloseFirst with
+                    | Some close -> sprintf " | Skipped while %s is open" close.App
+                    | None -> ""
+                sprintf "%s | %s | %d rule paths%s" (CleanTargets.getCategoryName t.Category) status pathCount closeFirst
             let detailTxt = TextBlock(Text = detail, FontSize = 11.0)
             detailTxt.Foreground <- textLow
             nameStack.Children.Add(detailTxt)
@@ -1057,18 +1095,18 @@ type MainWindow() as this =
                 match cb.IsChecked with
                 | v when v.HasValue && v.Value -> selectedGroups.Add(key) |> ignore
                 | _ -> selectedGroups.Remove(key) |> ignore
-                selectionTxt.Text <- sprintf "SELECTED: %d / %d" (groupedTargets |> List.filter (fun (k, _, _, _, _, _, _) -> selectedGroups.Contains(k)) |> List.length) groupedTargets.Length
+                selectionTxt.Text <- sprintf "SELECTED: %d / %d" (groupedTargets |> List.filter (fun (k, _, _, _, _, _, _, _) -> selectedGroups.Contains(k)) |> List.length) groupedTargets.Length
             )
             Grid.SetColumn(cb, 0); row.Children.Add(cb)
 
             let sizeText =
-                if currentScanResults.IsEmpty then "Analyze"
+                if not analyzed then "Analyze"
                 else formatBytes bytes
             let sizeBlock = TextBlock(Text = sizeText, Foreground = primary, FontWeight = FontWeight.Bold, FontSize = 13.0, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center)
             Grid.SetColumn(sizeBlock, 1); row.Children.Add(sizeBlock)
 
             let fileText =
-                if currentScanResults.IsEmpty then "-"
+                if not analyzed then "-"
                 else sprintf "%d" files
             let filesBlock = TextBlock(Text = fileText, FontSize = 13.0, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center)
             filesBlock.Foreground <- textLow

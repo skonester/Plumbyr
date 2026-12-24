@@ -47,18 +47,31 @@ type ScanEngine() =
                 if String.IsNullOrWhiteSpace(root) then [ "" ] else [ root ]
             walk initial startIndex
 
+    /// Walks a rule path without following links. A rule path that is itself a junction (a
+    /// cache moved to another drive, say) is still walked, but a junction or symbolic link
+    /// inside it can point anywhere, so its contents are neither measured nor deleted.
+    /// Otherwise this matches SearchOption: hidden and system files included, and an
+    /// unreadable folder fails the walk.
+    let walkOptions recursive =
+        EnumerationOptions(
+            RecurseSubdirectories = recursive,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false,
+            MatchType = MatchType.Win32)
+
+    let isLink (path: string) =
+        try File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint) with _ -> false
+
     let enumerateFilesSafe dir recursive =
         try
-            let option = if recursive then SearchOption.AllDirectories else SearchOption.TopDirectoryOnly
-            Directory.EnumerateFiles(dir, "*", option)
+            Directory.EnumerateFiles(dir, "*", walkOptions recursive)
             |> Seq.filter (isExcluded >> not)
             |> Seq.toArray
         with _ -> [||]
 
     let enumerateDirsSafe dir recursive =
         try
-            let option = if recursive then SearchOption.AllDirectories else SearchOption.TopDirectoryOnly
-            Directory.EnumerateDirectories(dir, "*", option)
+            Directory.EnumerateDirectories(dir, "*", walkOptions recursive)
             |> Seq.filter (isExcluded >> not)
             |> Seq.toArray
         with _ -> [||]
@@ -117,12 +130,23 @@ type ScanEngine() =
 
     member this.CleanTargets(targets: CleanTarget list) =
         stats <- { BytesFreed = 0uL; FilesDeleted = 0; FoldersDeleted = 0; Errors = 0; Warnings = 0 }
-        
+        // Groups whose app was open: a group has one target per path, but is reported once.
+        let skippedOpen = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
         for target in targets do
             let path = Environment.ExpandEnvironmentVariables(target.Path)
+            let openApp =
+                target.CloseFirst
+                |> Option.filter (fun close -> skippedOpen.Contains(target.Name) || CleanTargets.isOpen close)
             if isExcluded path then
                 Log.Warning("SKIP (PROTECTED): {Name}", target.Name)
                 onFileProcessed.Trigger(sprintf "SKIP (PROTECTED): %s" target.Name)
+            elif openApp.IsSome then
+                if skippedOpen.Add(target.Name) then
+                    let app = openApp.Value.App
+                    Log.Warning("SKIP (OPEN): {Name:l}, because {App:l} is open. Close it and clean again.", target.Name, app)
+                    onFileProcessed.Trigger(sprintf "SKIP (OPEN): %s, because %s is open" target.Name app)
+                    stats <- { stats with Warnings = stats.Warnings + 1 }
             else
                 for resolvedPath in expandWildcardPath path do
                     let before = stats
@@ -130,7 +154,9 @@ type ScanEngine() =
                         Log.Information("[{Source}] PURGING: {Name}", target.SourceFile, target.Name)
                         onFileProcessed.Trigger(sprintf "[%s] PURGING: %s" target.SourceFile target.Name)
                         this.CleanDirectory(resolvedPath, target.IsRecursive)
-                        if target.DeleteFolder then
+                        // A rule path that is a junction stays: it is how the cache was moved
+                        // to another drive, and the tool would recreate the folder on this one.
+                        if target.DeleteFolder && not (isLink resolvedPath) then
                             try
                                 Directory.Delete(resolvedPath, false)
                                 stats <- { stats with FoldersDeleted = stats.FoldersDeleted + 1 }
@@ -154,17 +180,15 @@ type ScanEngine() =
 
     member private this.CleanDirectory(dirPath: string, recursive: bool) =
         try
-            let allFiles = 
-                if recursive then Directory.GetFiles(dirPath, "*", SearchOption.AllDirectories) 
-                else Directory.GetFiles(dirPath)
-            
+            let allFiles = Directory.GetFiles(dirPath, "*", walkOptions recursive)
+
             let files = allFiles |> Array.filter (fun f -> not (isExcluded f))
-            
+
             for file in files do
                 this.CleanFile(file)
-                
+
             if recursive then
-                let dirs = Directory.GetDirectories(dirPath, "*", SearchOption.AllDirectories)
+                let dirs = Directory.GetDirectories(dirPath, "*", walkOptions true)
                 for dir in Array.rev dirs do
                     if not (isExcluded dir) then
                         try

@@ -28,6 +28,13 @@ type CleanStats = {
     mutable Warnings: int
 }
 
+/// An app that holds and rewrites a cleanup group's files while it runs, so the group is
+/// skipped until the app is closed. Processes are names without ".exe".
+type CloseFirst = {
+    App: string
+    Processes: string list
+}
+
 type CleanTarget = {
     Name: string
     Path: string
@@ -38,6 +45,10 @@ type CleanTarget = {
     Description: string
     NeedsAdmin: bool
     SourceFile: string
+    /// Never selected for the user: cleaning it costs a long re-download, a rebuild or a
+    /// re-index, which its description spells out.
+    CheckFirst: bool
+    CloseFirst: CloseFirst option
 }
 
 type ScanTargetResult = {
@@ -57,12 +68,19 @@ type JsonTarget = {
     needsAdmin: bool option
 }
 
+type JsonCloseFirst = {
+    app: string option
+    processes: string[] option
+}
+
 type JsonApp = {
     id: string option
     name: string option
     paths: string[] option
     description: string option
     childSubdir: string option
+    checkFirst: bool option
+    closeFirst: JsonCloseFirst option
 }
 
 type ChromiumCacheDirs = {

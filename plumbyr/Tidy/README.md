@@ -11,6 +11,31 @@ Plumbyr calls this C# library in-process from F#: it is a project reference of
 Installed apps, WSL & Docker and Windows leftovers pages are written in F#/Avalonia
 (`StartupView.fs`, `InstalledAppsView.fs`, `VirtualDisksView.fs`, `WindowsLeftoversView.fs`).
 
+## Developer tools rules
+
+`win32rules/devtools.json` adapts the 31 `dev_tools` entries of Tidy's
+`Catalog/catalog.json` into Plumbyr's rule format. It is data, not code from this
+folder. The catalog itself keeps only its `windowsCleanup` section. The conversion:
+
+- Tidy's `{Local}`, `{Roaming}` and `{Home}` become `${LOCALAPPDATA}`, `${APPDATA}`
+  and `${HOME}`. Wildcard paths such as `JetBrains\*\caches` keep their `*`.
+- `"tier": "medium"` becomes `"checkFirst": true`, so the group is never preselected.
+- `closeFirst` keeps Tidy's app name and process names; Plumbyr skips the group while
+  one of them runs, where Tidy asked you to close the app.
+- Explanations become the rules' descriptions, with small changes where a group also
+  covers Plumbyr's own paths (VS Code logs, Gradle daemon logs, older npm and pnpm
+  locations).
+
+Plumbyr's earlier dev rules moved into the same file. Where they looked in the wrong
+folder, Tidy's paths are used: npm (Plumbyr's Roaming folder stays, for older npm), pnpm,
+Bun, Composer, Deno (whose rule also deleted Deno apps' saved storage), JetBrains and
+Visual Studio, whose per-version folders Plumbyr never matched. Tidy's fuller path lists
+extend Plumbyr's for Yarn, Cargo, Go, Gradle, Conda, VS Code and Cursor. Seven groups are
+Plumbyr's alone: node-gyp, Android Studio (now matched by `AndroidStudio*\caches`),
+Windsurf, Sublime Text, RubyGems, AWS CLI and Google Cloud CLI. The RubyGems rule no longer
+deletes all of `~/.gem`, which also holds gems installed for your account and your
+`credentials`; it now covers only the spec cache and per-version `cache` folders.
+
 ## What is retained
 
 | Folder | Used by |
