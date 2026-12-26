@@ -53,7 +53,7 @@
     <EmbeddedResource Include="Assets\icon.png" LogicalName="Plumbyr.Payload/Assets/icon.png" />
     <EmbeddedResource Include="DriverScan.ps1" LogicalName="Plumbyr.Payload/Drivers/DriverScan.ps1" />
     <EmbeddedResource Include="DriverInstall.ps1" LogicalName="Plumbyr.Payload/Drivers/DriverInstall.ps1" />
-    <EmbeddedResource Include="..\COPYING" LogicalName="Plumbyr.Payload/Drivers/COPYING" />
+    <EmbeddedResource Include="..\LICENSE" LogicalName="Plumbyr.Payload/Drivers/COPYING" />
     <EmbeddedResource Include="SpaceScanner.fs" LogicalName="Plumbyr.Notices/Roomy-SpaceScanner.fs" />
     <EmbeddedResource Include="..\.build\recovery\x86_64-pc-windows-msvc\release\plumbyr-recovery.exe" LogicalName="Plumbyr.Payload/Reclaim/plumbyr-recovery.exe" />
     <EmbeddedResource Include="Reclaim\LICENSE" LogicalName="Plumbyr.Payload/Reclaim/LICENSE" />

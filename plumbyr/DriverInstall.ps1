@@ -1,7 +1,7 @@
 # Selected-update download/install flow adapted from StellarHub 1.0.0,
 # stellarhub/engine/drivers.py (_INSTALL), Esteban Arosemena and contributors.
 # https://github.com/estebanarosemena/StellarHub
-# GPL-3.0-only; see COPYING and docs/stellarhub-driver-scanning.md.
+# GPL-3.0-only; see LICENSE and docs/stellarhub-driver-scanning.md.
 # Modified for Plumbyr, 2026-11-19: exact revisions, strict per-update results,
 # verified optional restore point, cooperative stopping, and no forced reboot.
 param([Parameter(Mandatory=$true)][string]$Request, [Parameter(Mandatory=$true)][string]$StopFile)

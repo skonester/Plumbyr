@@ -1,7 +1,7 @@
 # Inventory and Windows Update queries adapted from StellarHub 1.0.0,
 # stellarhub/engine/drivers.py, by Esteban Arosemena and contributors.
 # https://github.com/estebanarosemena/StellarHub
-# GPL-3.0-only; see COPYING and docs/stellarhub-driver-scanning.md.
+# GPL-3.0-only; see LICENSE and docs/stellarhub-driver-scanning.md.
 # Modified for Plumbyr, 2026-11-19: strict JSON envelope, operation results,
 # complete device IDs, explicit failures, warnings, and separate read-only modes.
 param([ValidateSet('inventory', 'updates')][string]$Mode = 'updates')
