@@ -26,6 +26,21 @@ module Win32 =
     let STD_OUTPUT_HANDLE = -11
     let ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004u
 
+    [<DllImport("shell32.dll")>]
+    extern int private SHGetKnownFolderPath(Guid& folder, uint32 flags, IntPtr token, IntPtr& path)
+
+    /// %USERPROFILE%\AppData\LocalLow, wherever Windows has it: .NET has no SpecialFolder for it.
+    let localLowFolder () =
+        let mutable folder = Guid("A520A1A4-1780-4FF6-BD18-167343C5AF16")
+        let mutable path = IntPtr.Zero
+        let result = SHGetKnownFolderPath(&folder, 0u, IntPtr.Zero, &path)
+        try
+            if result = 0 then Marshal.PtrToStringUni(path)
+            else
+                System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "LocalLow")
+        finally
+            Marshal.FreeCoTaskMem(path)
+
     let checkAdminPrivileges () =
         let identity = System.Security.Principal.WindowsIdentity.GetCurrent()
         let principal = System.Security.Principal.WindowsPrincipal(identity)

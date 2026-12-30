@@ -38,6 +38,8 @@ module private SleepNative =
     [<DllImport("kernel32.dll")>]
     extern bool CloseHandle(nativeint handle)
     [<DllImport("kernel32.dll", SetLastError = true)>]
+    extern bool GetExitCodeProcess(nativeint handle, uint32& exitCode)
+    [<DllImport("kernel32.dll", SetLastError = true)>]
     extern bool IsProcessCritical(nativeint handle, bool& critical)
     [<DllImport("ntdll.dll")>]
     extern int NtSuspendProcess(nativeint handle)
@@ -205,6 +207,13 @@ module SleepPlatform =
             { new IDisposable with member _.Dispose() = cleanup() }
         with _ -> cleanup(); reraise()
 
+    /// Whether the process behind an open handle has exited. Its ID can't answer that: once the
+    /// process is gone, Windows may give the ID to a new one.
+    let handleExited (handle: nativeint) =
+        let mutable exitCode = 0u
+        let stillActive = 259u
+        SleepNative.GetExitCodeProcess(handle, &exitCode) && exitCode <> stillActive
+
     type WindowsSleepPlatform(log: string -> unit) =
         let suspended = Dictionary<int, nativeint * SleepRecoveryProcess>()
         let devices = HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -239,20 +248,11 @@ module SleepPlatform =
 
         let restore () =
             for KeyValue(pid, (handle, _)) in suspended |> Seq.toArray do
-                if SleepNative.NtResumeProcess(handle) = 0 then
+                // An exited process needs no restoration.
+                if SleepNative.NtResumeProcess(handle) = 0 || handleExited handle then
                     SleepNative.CloseHandle(handle) |> ignore
                     suspended.Remove(pid) |> ignore
-                else
-                    // An exited process needs no restoration; the retained handle prevents PID reuse.
-                    try
-                        use child = Process.GetProcessById(pid)
-                        if child.HasExited then
-                            SleepNative.CloseHandle(handle) |> ignore
-                            suspended.Remove(pid) |> ignore
-                        else log (sprintf "Could not resume process %d; recovery will retry." pid)
-                    with :? ArgumentException ->
-                        SleepNative.CloseHandle(handle) |> ignore
-                        suspended.Remove(pid) |> ignore
+                else log (sprintf "Could not resume process %d; recovery will retry." pid)
             for device in devices |> Seq.toArray do
                 let mutable node = 0u
                 if SleepNative.CM_Locate_DevNodeW(&node, device, 0u) = 0u && SleepNative.CM_Enable_DevNode(node, 0u) = 0u then

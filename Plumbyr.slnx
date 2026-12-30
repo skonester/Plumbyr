@@ -1,4 +1,5 @@
 <Solution>
   <Project Path="plumbyr/Plumbyr.fsproj" />
+  <Project Path="plumbyr/NodeRuntime/Plumbyr.Node.csproj" />
   <Project Path="plumbyr/Tidy/Tidy.Core.csproj" />
 </Solution>

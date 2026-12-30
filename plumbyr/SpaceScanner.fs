@@ -26,6 +26,7 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
+open System.IO.Enumeration
 open System.Security
 open System.Threading
 
@@ -83,6 +84,9 @@ module SpaceScanner =
                 progress.Report(snapshot())
                 timer.Restart()
 
+        let isBig length = biggest.Count < 40 || length > (biggest.Peek()).Size
+        let mutable sinceReport = 0
+
         // Enumerate hidden/system entries too, and count access failures explicitly.
         let options = EnumerationOptions(RecurseSubdirectories = false, IgnoreInaccessible = false,
                                          AttributesToSkip = enum<FileAttributes> 0, ReturnSpecialDirectories = false)
@@ -98,26 +102,35 @@ module SpaceScanner =
                 if (File.GetAttributes(node.FullPath)).HasFlag(FileAttributes.ReparsePoint) then
                     links <- links + 1L
                 else
-                    for entry in DirectoryInfo(node.FullPath).EnumerateFileSystemInfos("*", options) do
+                    // Attributes and sizes come with the listing. Most files need no name, so only
+                    // folders and candidates for the biggest files get one.
+                    let entries =
+                        FileSystemEnumerable<struct (FileAttributes * int64 * string)>(
+                            node.FullPath,
+                            (fun entry ->
+                                let named = entry.IsDirectory || isBig entry.Length
+                                struct (entry.Attributes, entry.Length, (if named then entry.FileName.ToString() else null))),
+                            options)
+                    for struct (attributes, length, name) in entries do
                         ct.ThrowIfCancellationRequested()
-                        try
-                            if entry.Attributes.HasFlag(FileAttributes.ReparsePoint) then
-                                links <- links + 1L
-                            elif entry.Attributes.HasFlag(FileAttributes.Directory) then
-                                let child = SpaceNode(entry.Name, entry.FullName, Some node)
-                                node.Children.Add(child)
-                                pending.Push(child)
-                            else
-                                let length = (entry :?> FileInfo).Length
-                                node.FileBytes <- node.FileBytes + length
-                                node.FileCount <- node.FileCount + 1L
-                                bytes <- bytes + length
-                                files <- files + 1L
-                                if biggest.Count < 40 || length > (biggest.Peek()).Size then
-                                    biggest.Enqueue({ FullPath = entry.FullName; Size = length }, length)
-                                    if biggest.Count > 40 then biggest.Dequeue() |> ignore
-                        with ex when isReadError ex -> skipped <- skipped + 1L
-                        report false
+                        if attributes.HasFlag(FileAttributes.ReparsePoint) then
+                            links <- links + 1L
+                        elif attributes.HasFlag(FileAttributes.Directory) then
+                            let child = SpaceNode(name, Path.Combine(node.FullPath, name), Some node)
+                            node.Children.Add(child)
+                            pending.Push(child)
+                        else
+                            node.FileBytes <- node.FileBytes + length
+                            node.FileCount <- node.FileCount + 1L
+                            bytes <- bytes + length
+                            files <- files + 1L
+                            if isBig length then
+                                biggest.Enqueue({ FullPath = Path.Combine(node.FullPath, name); Size = length }, length)
+                                if biggest.Count > 40 then biggest.Dequeue() |> ignore
+                        sinceReport <- sinceReport + 1
+                        if sinceReport >= 256 then
+                            sinceReport <- 0
+                            report false
             with ex when isReadError ex -> skipped <- skipped + 1L
             report false
 

@@ -74,8 +74,13 @@ let main _ =
         click (button "Choose folder" view)
         waitUntil "folder scan" (fun () -> messages |> Seq.exists (fun message -> message.StartsWith("Space map complete.")))
         check (descendants<TextBlock> view |> Seq.exists (fun t -> not (isNull t.Text) && t.Text.StartsWith("Mapped"))) "Missing scan summary"
+        waitUntil "drive list" (fun () -> not (isNull (descendants<ComboBox> view |> Seq.head).ItemsSource))
         check (hasText "big.bin" view && hasText "root.bin" view) "Biggest files are missing"
         check (not (button "Up" view).IsEnabled) "Up should be disabled at the scan root"
+        let drives = descendants<ComboBox> view |> Seq.exactlyOne
+        click (button "Refresh drives" view)
+        waitUntil "drive refresh" (fun () -> (button "Refresh drives" view).IsEnabled)
+        check (drives.ItemCount > 0 && drives.SelectedIndex >= 0 && hasText "big.bin" view) "Refreshing the drives cleared the map"
         let folderRow = descendants<Button> view |> Seq.find (fun item -> hasText "Large folder  ›" item)
         click folderRow
         check (hasText "Nested  ›" view && (button "Up" view).IsEnabled) "Folder drill-down failed"

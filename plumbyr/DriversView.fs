@@ -17,6 +17,7 @@ open Avalonia.Threading
 open Avalonia.Styling
 open Synthora.Controls
 open Synthora.Overlays
+open AvaloniaEdit
 
 // -----------------------------------------------------------------------
 // DataGrid row view-model
@@ -102,11 +103,8 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
     let mutable classClasses  : string array     = [||]
 
     // ----- theme resources (Synthora; app runs Dark-only so a static lookup is fine) -----
-    let brush (key: string) = Application.Current.FindResource(key) :?> IBrush
-    // Matches Plumbyr's near-black window background elsewhere in the app.
-    let cardBg = SolidColorBrush.Parse("#121212") :> IBrush
-    let textLow = brush "ThemeForegroundLowBrush"
-    let solidButtonTheme = Application.Current.FindResource("SolidButtonTheme") :?> ControlTheme
+    let cardBg = PageKit.cardBackground ()
+    let textLow = PageKit.brush "ThemeForegroundLowBrush"
 
     // ----- UI controls -----
     let statusLabel =
@@ -123,7 +121,9 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
                               CanUserResizeColumns = true, MaxHeight = 180.0, MinHeight = 90.0,
                               IsVisible = false, BorderThickness = Thickness(0.0))
 
+    let mutable updateScanShown = false
     let showUpdateScan (scan: DriverUpdateScan) =
+        updateScanShown <- true
         lastScanLabel.Text <- sprintf "%s: %s — %d update(s)."
             (if scan.Warnings.IsEmpty then "Last successful scan" else "Incomplete scan")
             (scan.CheckedAt.ToLocalTime().ToString("g")) scan.Updates.Length
@@ -136,17 +136,14 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
     // Kept as an explicit near-black / green console skin — a deliberate "terminal" look,
     // not a stray hardcoded chrome color, so it isn't sourced from the theme palette.
     let logBox =
-        TextBox(AcceptsReturn = true, IsReadOnly = true,
-                Background   = SolidColorBrush.Parse("#0a0a0a"),
-                Foreground   = Brushes.LimeGreen,
-                FontFamily   = FontFamily("Consolas"),
-                FontSize     = 12.0,
-                TextWrapping = TextWrapping.Wrap)
-
-    // We hold a reference to the scroll viewer wrapping logBox so we can scroll it
-    let logScroll =
-        ScrollViewer(HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                     VerticalScrollBarVisibility   = ScrollBarVisibility.Auto)
+        TextEditor(IsReadOnly = true, WordWrap = true,
+                   Background = PageKit.consoleBackground (),
+                   Foreground = PageKit.consoleText (),
+                   FontFamily = FontFamily("Consolas"),
+                   FontSize   = 12.0,
+                   Padding    = Thickness(8.0),
+                   HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                   VerticalScrollBarVisibility   = ScrollBarVisibility.Auto)
 
     let driverGrid =
         DataGrid(AutoGenerateColumns  = false,
@@ -169,18 +166,21 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
                   FontSize            = 12.0,
                   VerticalAlignment   = VerticalAlignment.Center)
 
+    // Otherwise following the newest line scrolls past it, to an empty box.
+    do logBox.Options.AllowScrollBelowDocument <- false
+
     // ----- helpers -----
 
-    let appendLog (msg: string) =
-        Dispatcher.UIThread.Post(fun () ->
-            try
-                if not disposed then
-                    let prev = if isNull logBox.Text then "" else logBox.Text
-                    let ts = DateTime.Now.ToString("HH:mm:ss")
-                    logBox.Text <- prev + sprintf "[%s] %s\n" ts msg
-                    logScroll.ScrollToEnd()
-            with _ -> ()
-        )
+    let logFeed =
+        LogFeed(fun batch ->
+            if not disposed then
+                logBox.AppendText batch
+                // Keep the newest lines. Trimming well below the limit avoids doing it every time.
+                let document = logBox.Document
+                if document.TextLength > 64000 then
+                    document.Remove(0, document.GetLineByOffset(document.TextLength - 48000).Offset)
+                logBox.ScrollToEnd())
+    let appendLog (msg: string) = logFeed.Add msg
 
     let setProgress (pct: int) =
         Dispatcher.UIThread.Post(fun () ->
@@ -210,7 +210,7 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
         // The worker owns this slot until it actually exits, even if it ignores cancellation.
         cancelButton.IsEnabled <- false
         statusLabel.Text <-
-            if installing then "Stopping after the current Windows Update operation finishes. Completed driver changes will be kept."
+            if installing then "Stopping after the current driver operation finishes. Completed driver changes will be kept."
             else "Cancelling — waiting for the active driver task to stop…"
 
     let runTask (label: string) (indeterminate: bool) (isInstallation: bool) (work: CancellationToken -> string) =
@@ -269,24 +269,25 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
 
     let applyFilter () =
         let text =
-            if isNull searchBox.Text then "" else searchBox.Text.Trim().ToLowerInvariant()
+            if isNull searchBox.Text then "" else searchBox.Text.Trim()
         let cls =
             match classFilter.SelectedItem with
-            | :? string as s when s <> "All Classes" -> s.ToLowerInvariant()
+            | :? string as s when s <> "All Classes" -> s
             | _ -> ""
+        let has (part: string) (value: string) = value.Contains(part, StringComparison.OrdinalIgnoreCase)
         let filtered =
             allDriverRows
             |> Array.filter (fun r ->
                 let matchText =
                     text = "" ||
-                    r.DeviceName.ToLowerInvariant().Contains(text) ||
-                    r.Manufacturer.ToLowerInvariant().Contains(text) ||
-                    r.Provider.ToLowerInvariant().Contains(text) ||
-                    r.DeviceClass.ToLowerInvariant().Contains(text) ||
-                    r.InfName.ToLowerInvariant().Contains(text) ||
-                    r.DriverVersion.ToLowerInvariant().Contains(text)
+                    has text r.DeviceName ||
+                    has text r.Manufacturer ||
+                    has text r.Provider ||
+                    has text r.DeviceClass ||
+                    has text r.InfName ||
+                    has text r.DriverVersion
                 let matchClass =
-                    cls = "" || r.DeviceClass.ToLowerInvariant().Contains(cls)
+                    cls = "" || has cls r.DeviceClass
                 matchText && matchClass)
         driverGrid.ItemsSource   <- filtered
         driverCountTxt.Text      <- sprintf "%d / %d drivers" filtered.Length allDriverRows.Length
@@ -319,7 +320,11 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
         driverGrid.Columns.Add(col "Driver Date"    "DriverDate"    100.0)
         driverGrid.Columns.Add(col "INF File"       "InfName"       180.0)
         driverGrid.Columns.Add(col "Provider"       "Provider"      160.0)
-        driverGrid.Columns.Add(col "Device status"  "Status"        110.0)
+        driverGrid.Columns.Add(PageKit.tagColumn "Device status" "Status" 120.0 (function
+            | "OK" -> TagType.Success
+            | "Disabled" -> TagType.Warning
+            | "Unknown" -> TagType.None
+            | _ -> TagType.Error))
         let selectionTemplate = FuncDataTemplate<DriverUpdateRow>((fun _ _ ->
             let checkbox = CheckBox(HorizontalAlignment = HorizontalAlignment.Center)
             checkbox.Bind(CheckBox.IsCheckedProperty, Binding("Selected", Mode = BindingMode.TwoWay)) |> ignore
@@ -327,7 +332,12 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
             checkbox :> Control), true)
         updateGrid.Columns.Add(DataGridTemplateColumn(Header = "Install", CellTemplate = selectionTemplate, Width = DataGridLength(60.0)))
         updateGrid.Columns.Add(col "Device / model" "Device" 230.0)
-        updateGrid.Columns.Add(col "Result" "Status" 210.0)
+        updateGrid.Columns.Add(PageKit.tagColumn "Result" "Status" 230.0 (fun status ->
+            if status = "Installed" then TagType.Success
+            elif status = "Available" then TagType.Information
+            elif status.StartsWith("Failed", StringComparison.Ordinal) then TagType.Error
+            elif status = "Not attempted" then TagType.None
+            else TagType.Warning))
         updateGrid.Columns.Add(col "Installed version" "Current" 145.0)
         updateGrid.Columns.Add(col "Windows Update offer" "Title" 310.0)
         updateGrid.Columns.Add(col "Provider" "Provider" 130.0)
@@ -348,27 +358,26 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
                        Padding      = Thickness(16.0, 0.0),
                        FontWeight   = FontWeight.SemiBold,
                        Margin       = Thickness(0.0, 0.0, 8.0, 0.0),
-                       Theme        = solidButtonTheme)
+                       Theme        = PageKit.buttonTheme (variant <> ""))
             if variant <> "" then btn.Classes.Add(variant)
             btn
 
         let scanBtn       = mkBtn "Scan Drivers"               "Primary"
-        let checkUpdBtn   = mkBtn "Check Updates"              "Question"
+        let checkUpdBtn   = mkBtn "Check Updates"              ""
         let installUpdBtn = installButton
         installUpdBtn.Height <- 38.0
         installUpdBtn.Padding <- Thickness(16.0, 0.0)
         installUpdBtn.Margin <- Thickness(0.0, 0.0, 8.0, 0.0)
-        installUpdBtn.Theme <- solidButtonTheme
+        installUpdBtn.Theme <- PageKit.buttonTheme true
         installUpdBtn.Classes.Add("Success")
-        let backupBtn     = mkBtn "Backup Drivers"             "Warning"
-        let installFolBtn = mkBtn "Install from Folder"        "Secondary"
+        let backupBtn     = mkBtn "Backup Drivers"             ""
+        let installFolBtn = mkBtn "Install from Folder"        ""
         let restoreBtn    = mkBtn "Restore Point"              ""
         let exportCsvBtn  = mkBtn "Export CSV"                 ""
         let cancelBtn = cancelButton
         cancelBtn.Height <- 38.0
         cancelBtn.Padding <- Thickness(16.0, 0.0)
-        cancelBtn.Theme <- solidButtonTheme
-        cancelBtn.Classes.Add("Error")
+        cancelBtn.Theme <- PageKit.buttonTheme false
         taskButtons.AddRange [scanBtn; checkUpdBtn; installUpdBtn; backupBtn; installFolBtn; restoreBtn; exportCsvBtn]
         let selectAll = mkBtn "Select all updates" ""
         let clear = mkBtn "Clear selection" ""
@@ -412,15 +421,14 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
         statusStrip.Child <- statusStack
 
         // Log box — kept as the same deliberate terminal skin as logBox above.
-        logScroll.Content <- logBox
         let logBorder =
-            Border(Background       = SolidColorBrush.Parse("#0a0a0a"),
+            Border(Background       = PageKit.consoleBackground (),
                    CornerRadius     = CornerRadius(8.0),
-                   BorderBrush      = SolidColorBrush.Parse("#222"),
+                   BorderBrush      = PageKit.consoleBorder (),
                    BorderThickness  = Thickness(1.0),
                    Margin           = Thickness(0.0, 0.0, 0.0, 12.0),
                    MaxHeight        = 200.0)
-        logBorder.Child <- logScroll
+        logBorder.Child <- logBox
 
         // Root grid
         let root = Grid(RowDefinitions = RowDefinitions("Auto,Auto,Auto,Auto,Auto,Auto,Auto,*"),
@@ -435,7 +443,11 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
         Grid.SetRow(driverGrid, 7); root.Children.Add(driverGrid)
 
         this.Content <- root
-        backend.LastScan() |> Option.iter showUpdateScan
+        // Read off the UI thread; a check that finishes first wins.
+        Task.Run(fun () ->
+            match backend.LastScan() with
+            | Some scan -> Dispatcher.UIThread.Post(fun () -> if not disposed && not updateScanShown then showUpdateScan scan)
+            | None -> ()) |> ignore
 
         // ----- event handlers -----
 
@@ -539,7 +551,7 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
                     let opts = FolderPickerOpenOptions(Title = "Select folder to save driver backup", AllowMultiple = false)
                     let! folders = storage.OpenFolderPickerAsync(opts)
                     if folders.Count > 0 then
-                        let dest = folders.[0].Path.LocalPath.TrimEnd('\\', '/')
+                        let dest = folders.[0].Path.LocalPath
                         runTask "Backup Drivers" false false (fun ct ->
                             DriverService.backupDrivers dest ct appendLog setProgress
                             "Driver backup task finished. See log for its results.")
@@ -554,8 +566,8 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
                     let opts = FolderPickerOpenOptions(Title = "Select folder containing .inf driver files", AllowMultiple = false)
                     let! folders = storage.OpenFolderPickerAsync(opts)
                     if folders.Count > 0 then
-                        let src = folders.[0].Path.LocalPath.TrimEnd('\\', '/')
-                        runTask "Install Drivers from Folder" false false (fun ct ->
+                        let src = folders.[0].Path.LocalPath
+                        runTask "Install Drivers from Folder" false true (fun ct ->
                             DriverService.installDriversFromFolder src ct appendLog setProgress
                             "Driver installation task finished. See log for its results.")
                 } |> ignore
@@ -591,8 +603,10 @@ type DriversView(writeToLog: string -> unit, storage: IStorageProvider,
                                 let drivers = allDriverRows |> Array.map (fun r -> r.Item) |> Array.toList
                                 DriverService.exportDriversCsv drivers file.Path.LocalPath
                                 logAndStatus (sprintf "Exported %d drivers to: %s" drivers.Length file.Name)
+                                PageKit.tip this (sprintf "Exported %d drivers to %s" drivers.Length file.Name)
                             with ex ->
                                 logAndStatus (sprintf "[ERROR] Export failed: %s" ex.Message)
+                                PageKit.tipError this "The driver list could not be exported."
                     } |> ignore
                 ) |> ignore
         )

@@ -7,20 +7,25 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
     <RootNamespace>WindowsCleaner</RootNamespace>
-    <Version>1.0.6</Version>
+    <Version>1.1.0</Version>
     <Product>Plumbyr</Product>
     <AssemblyTitle>Plumbyr</AssemblyTitle>
     <Description>Plumbing Linked Universal Maintenance &amp; Binary Yield Reclaimer</Description>
     <Copyright>Copyright (C) 2026 Plumbyr contributors</Copyright>
-    <NodeRuntimeDir>$(MSBuildProjectDirectory)\..\.build\node\win-x64</NodeRuntimeDir>
+    <!-- Restore and build the referenced projects one at a time. In parallel, MSBuild compiles
+         Plumbyr in a worker kept from an earlier build, where Avalonia's XAML step fails because
+         "Plumbyr.dll is being used by another process". -->
+    <BuildInParallel>false</BuildInParallel>
+    <RestoreBuildInParallel>false</RestoreBuildInParallel>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="Types.fs" />
     <Compile Include="AppFiles.fs" />
     <Compile Include="Win32.fs" />
-    <Compile Include="FileOperations.fs" />
-    <Compile Include="ActivityLog.fs" />
+    <Compile Include="LogFeed.fs" />
+    <Compile Include="PageKit.fs" />
+    <Compile Include="CommandPrompt.fs" />
     <Compile Include="CleaningHistory.fs" />
     <Compile Include="RuleLoader.fs" />
     <Compile Include="CleanTargets.fs" />
@@ -41,7 +46,6 @@
     <Compile Include="SleepService.fs" />
     <Compile Include="SleepPlatform.fs" />
     <Compile Include="SleepView.fs" />
-    <Compile Include="PageKit.fs" />
     <Compile Include="WindowsLeftoversView.fs" />
     <Compile Include="VirtualDisksView.fs" />
     <Compile Include="InstalledAppsView.fs" />
@@ -61,13 +65,10 @@
     <EmbeddedResource Include="..\win32rules\*.json" LogicalName="Plumbyr.Payload/win32rules/%(Filename)%(Extension)" />
     <EmbeddedResource Include="Kudu\worker.mjs" LogicalName="Plumbyr.Payload/Kudu/worker.mjs" />
     <EmbeddedResource Include="Kudu\vendor\*.ts;Kudu\vendor\browsers.json;Kudu\vendor\LICENSE" LogicalName="Plumbyr.Payload/Kudu/vendor/%(Filename)%(Extension)" />
-    <EmbeddedResource Include="$(NodeRuntimeDir)\node.exe" LogicalName="Plumbyr.Payload/Kudu/node.exe" />
-    <EmbeddedResource Include="$(NodeRuntimeDir)\LICENSE" LogicalName="Plumbyr.Payload/Kudu/NODE-LICENSE" />
   </ItemGroup>
 
-  <Target Name="PrepareBundledNode" BeforeTargets="PrepareForBuild">
+  <Target Name="CheckBundledNodePlatform" BeforeTargets="PrepareForBuild">
     <Error Condition="'$(RuntimeIdentifier)' != '' And '$(RuntimeIdentifier)' != 'win-x64'" Text="Bundled Node currently supports win-x64. Use the SingleFile publish profile." />
-    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\scripts\Prepare-Node.ps1&quot;" />
   </Target>
 
   <Target Name="PrepareRecoveryWorker" BeforeTargets="PrepareForBuild">
@@ -75,26 +76,27 @@
   </Target>
 
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="12.1.2" />
+    <PackageReference Include="Avalonia" Version="12.1.4" />
     <PackageReference Include="Avalonia.AvaloniaEdit" Version="12.0.0" />
     <PackageReference Include="Avalonia.Controls.DataGrid" Version="12.1.2" />
-    <PackageReference Include="Avalonia.Desktop" Version="12.1.2" />
-    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.4" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.4" />
     <PackageReference Include="ByteSize" Version="2.1.2" />
-    <PackageReference Include="FSharp.Json" Version="0.4.1" />
+    <PackageReference Include="Iciclecreek.Avalonia.Terminal" Version="4.3.4" />
     <PackageReference Include="Serilog" Version="4.3.1" />
     <PackageReference Include="Serilog.Sinks.Debug" Version="3.0.0" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
     <PackageReference Include="Synthora" Version="2.5.2" />
     <PackageReference Include="System.Management" Version="10.0.7" />
     <PackageReference Include="System.Diagnostics.EventLog" Version="10.0.7" />
-    <PackageReference Include="Tmds.DBus.Protocol" Version="0.94.1" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- Tidy's retained C# engine (MIT), called in-process: see Tidy/README.md. -->
     <ProjectReference Include="Tidy\Tidy.Core.csproj" />
+    <!-- The bundled Node runtime, loaded only for browser analysis. -->
+    <ProjectReference Include="NodeRuntime\Plumbyr.Node.csproj" />
   </ItemGroup>
 
 </Project>

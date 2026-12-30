@@ -1,13 +1,6 @@
 namespace WindowsCleaner
 
 open System
-open FSharp.Json
-
-type LogLevel =
-    | INFO
-    | WARNING
-    | ERR
-    | SUCCESS
 
 type CleanCategory = 
     | SystemTemporary
@@ -45,8 +38,8 @@ type CleanTarget = {
     Description: string
     NeedsAdmin: bool
     SourceFile: string
-    /// Never selected for the user: cleaning it costs a long re-download, a rebuild or a
-    /// re-index, which its description spells out.
+    /// Never selected for the user: cleaning it costs a long re-download, a rebuild, a
+    /// re-index or recovery data such as rollback files, which its description spells out.
     CheckFirst: bool
     CloseFirst: CloseFirst option
 }
@@ -60,12 +53,13 @@ type ScanTargetResult = {
     Error: string option
 }
 
-// JSON Structure Types
+// Cleanup rule files, as RuleLoader.parseRules reads them.
 type JsonTarget = {
     path: string option
     subcategory: string option
     description: string option
     needsAdmin: bool option
+    checkFirst: bool option
 }
 
 type JsonCloseFirst = {
@@ -74,7 +68,6 @@ type JsonCloseFirst = {
 }
 
 type JsonApp = {
-    id: string option
     name: string option
     paths: string[] option
     description: string option
@@ -92,20 +85,19 @@ type ChromiumCacheDirs = {
 
 type ChromiumBrowser = {
     key: string option
-    [<JsonField("base")>]
     basePath: string option
+    /// A second folder laid out like basePath, for browsers that keep their caches apart from the profile.
+    cacheBase: string option
+    /// Opera's older versions keep the profile in basePath itself, not in Default or Profile N.
+    profileAtBase: bool option
 }
 
 type FirefoxConfig = {
-    [<JsonField("base")>]
-    basePath: string option
     cache: string option
 }
 
 type FirefoxFork = {
     key: string option
-    [<JsonField("base")>]
-    basePath: string option
     cache: string option
 }
 
@@ -117,14 +109,13 @@ type SharedDbFileSets = {
 type DatabaseTarget = {
     label: string option
     basePath: string option
-    dbFiles: obj option
+    /// A single string in the file, often an alias such as "$chromium", is read as one entry.
+    dbFiles: string[] option
     multiProfile: bool option
-    profilePattern: string[] option
     description: string option
 }
 
 type RulesFile = {
-    [<JsonField("type")>]
     ruleType: string option
     cleanTargets: JsonTarget[] option
     singleFileTargets: JsonTarget[] option
@@ -137,6 +128,7 @@ type RulesFile = {
     redistPatterns: string[] option
     sharedDbFileSets: SharedDbFileSets option
     targets: DatabaseTarget[] option
+    protectedEventLogs: string[] option
 }
 
 type AggregatedStats = {

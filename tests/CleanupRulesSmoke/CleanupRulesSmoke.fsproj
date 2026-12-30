@@ -6,5 +6,6 @@
   <ItemGroup>
     <Compile Include="Program.fs" />
     <ProjectReference Include="../../plumbyr/Plumbyr.fsproj" />
+    <PackageReference Include="Avalonia.Headless" Version="12.1.4" />
   </ItemGroup>
 </Project>

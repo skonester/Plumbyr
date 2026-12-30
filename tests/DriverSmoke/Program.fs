@@ -101,6 +101,7 @@ type TestApp() =
     override this.Initialize() =
         this.Styles.Add(Avalonia.Themes.Fluent.FluentTheme())
         this.Styles.Add(Synthora.SynthoraTheme())
+        this.Styles.Add(Avalonia.Markup.Xaml.Styling.StyleInclude(baseUri = null, Source = Uri("avares://AvaloniaEdit/Themes/Fluent/AvaloniaEdit.xaml")))
 
 let descendants<'T when 'T :> Control> (root: Control) = root.GetLogicalDescendants() |> Seq.choose (function :? 'T as c -> Some c | _ -> None)
 let uiWait label predicate =
@@ -140,6 +141,7 @@ let uiTests directory scan empty =
     let last = descendants<TextBlock> view |> Seq.find (fun b -> b.Name = "DriverLastScan")
     let updates = descendants<DataGrid> view |> Seq.find (fun b -> b.Name = "DriverUpdateResults")
     let busy = descendants<ProgressBar> view |> Seq.find (fun b -> b.Name = "DriverTaskProgress")
+    uiWait "last scan loaded" (fun () -> updates.IsVisible)
     let cachedLabel = last.Text
     click "Check Updates"
     uiWait "failed scan completion" (fun () -> (button "Check Updates").IsEnabled)
@@ -249,6 +251,23 @@ let uiTests directory scan empty =
     check (status.Text = closingStatus && last.Text = closingResults) "Disposed view accepted a late result"
     window.Close()
 
+let serviceTests () =
+    let clean = DriverService.cleanFolderPath
+    check (clean @"D:\" = @"D:\" && clean "D:" = @"D:\" && clean "D:/" = @"D:\") "A drive root lost its separator"
+    check (clean @" C:\My Drivers\ " = @"C:\My Drivers") "A folder kept its trailing separator"
+    check (DriverService.csvField "=1+1" = "\"'=1+1\"" && DriverService.csvField "a\"b" = "\"a\"\"b\"" && DriverService.csvField null = "\"\"") "CSV values aren't neutralized or quoted"
+    let lines = System.Collections.Concurrent.ConcurrentQueue<string>()
+    let script = "Write-Output 'it''s one argument'; exit 3"
+    check (DriverService.runProcess "powershell.exe" [ "-NoProfile"; "-NonInteractive"; "-Command"; script ] CancellationToken.None lines.Enqueue = 3) "The exit code was lost"
+    check (lines.ToArray() = [| "it's one argument" |]) (sprintf "Arguments or output changed: %A" (lines.ToArray()))
+    use cts = new CancellationTokenSource(500)
+    let timer = Stopwatch.StartNew()
+    try
+        DriverService.runProcess "ping.exe" [ "-n"; "60"; "127.0.0.1" ] cts.Token ignore |> ignore
+        failwith "A cancelled tool reported a result"
+    with :? OperationCanceledException -> ()
+    check (timer.Elapsed < TimeSpan.FromSeconds(20.0)) "Cancelling didn't stop the tool"
+
 [<STAThread; EntryPoint>]
 let main args =
     if args.Length > 0 && args[0] = "--fixture-worker" then
@@ -260,6 +279,7 @@ let main args =
         let scan, empty = scannerTests directory
         InstallerChecks.run directory scan.Updates.Head
         processTests directory
+        serviceTests ()
         uiTests directory scan empty
         printfn "Driver scanning, installation, cache, worker lifetime, and UI smoke checks passed. Previews: %s" directory
         0

@@ -21,11 +21,10 @@ type private SpaceDrive = { Root: string; Title: string }
 type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this =
     inherit UserControl()
 
-    // This view is constructed before attachment to Plumbyr's dark window.
-    let brush (key: string) = Application.Current.FindResource(Avalonia.Styling.ThemeVariant.Dark, key) :?> IBrush
-    let muted = brush "ThemeForegroundLowBrush"
-    let primary = brush "PrimaryBrush"
-    let cardBrush = SolidColorBrush.Parse("#121212")
+    let muted = PageKit.brush "ThemeForegroundLowBrush"
+    let primary = PageKit.brush "PrimaryBrush"
+    let cardBrush = PageKit.cardBackground ()
+    let barTrack = SolidColorBrush(Colors.White, 0.12).ToImmutable()
     let bytes size = ByteSize.FromBytes(float size).ToString()
     let mutable activeScan: CancellationTokenSource option = None
     let mutable disposed = false
@@ -36,9 +35,10 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
 
     let drivePicker = ComboBox(MinWidth = 250.0, MaxWidth = 330.0)
     let scanButton = Button(Content = "Scan", Padding = Thickness(18.0, 10.0),
-                            Theme = (Application.Current.FindResource("SolidButtonTheme") :?> Avalonia.Styling.ControlTheme))
+                            Theme = PageKit.buttonTheme true)
     let cancelButton = Button(Content = "Cancel", IsEnabled = false, Padding = Thickness(16.0, 10.0))
     let folderButton = Button(Content = "Choose folder", Padding = Thickness(16.0, 10.0))
+    let refreshDrivesButton = Button(Content = "Refresh drives", Padding = Thickness(16.0, 10.0))
     let status = TextBlock(Text = "Pick a drive and select Scan to see what's using your space.",
                            Foreground = muted, TextWrapping = TextWrapping.Wrap)
     let sourceLabel = TextBlock(Foreground = muted, TextWrapping = TextWrapping.Wrap, IsVisible = false)
@@ -48,24 +48,25 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
     let crumbs = WrapPanel(Orientation = Orientation.Horizontal)
     let currentSize = TextBlock(FontSize = 21.0, FontWeight = FontWeight.SemiBold)
     let rows = StackPanel(Spacing = 6.0)
+    let folderScroll = ScrollViewer(Content = rows, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto)
     let bigRows = StackPanel(Spacing = 6.0)
-    let empty = TextBlock(Text = "See exactly what's using your space.\nScan a drive or choose a folder to begin.",
-                          Foreground = muted, TextWrapping = TextWrapping.Wrap, Margin = Thickness(8.0, 28.0))
+    let empty = PageKit.emptyBox "Pick a drive and select Scan, or choose a folder."
+    let incompleteBanner = PageKit.warningBanner "This map is incomplete"
+    let compactTheme = PageKit.theme "BorderlessButtonTheme"
+
+    let reportProblem (problem: string) =
+        status.Text <- problem
+        writeToLog problem
 
     let reveal (path: string) =
-        try
-            if not (Directory.Exists(path) || File.Exists(path)) then
-                raise (FileNotFoundException("That location is no longer available. Rescan to refresh the map."))
-            let start = ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
-                                         UseShellExecute = true, Arguments = "/select,\"" + path + "\"")
-            Process.Start(start) |> ignore
-        with ex ->
-            status.Text <- "Couldn't open File Explorer: " + ex.Message
-            writeToLog status.Text
+        try PageKit.reveal path
+        with ex -> reportProblem ("Couldn't open File Explorer: " + ex.Message)
 
     let clearResults () =
         current <- None
         unseen <- 0L
+        incompleteBanner.Text <- ""
         rows.Children.Clear()
         rows.Children.Add(empty)
         bigRows.Children.Clear()
@@ -91,7 +92,7 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
             let target = chain[index]
             if index > 0 then
                 crumbs.Children.Add(TextBlock(Text = "/", Foreground = muted, Margin = Thickness(5.0), VerticalAlignment = VerticalAlignment.Center))
-            let crumb = Button(Content = target.Name, Padding = Thickness(7.0), MaxWidth = 220.0)
+            let crumb = Button(Content = target.Name, Padding = Thickness(7.0), MaxWidth = 220.0, Theme = compactTheme)
             ToolTip.SetTip(crumb, target.FullPath)
             crumb.Click.Add(fun _ -> navigate target)
             crumbs.Children.Add(crumb)
@@ -99,6 +100,7 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
         revealButton.IsEnabled <- true
         currentSize.Text <- bytes node.Size
         renderRows node
+        folderScroll.Offset <- Vector()
 
     and renderRows (node: SpaceNode) =
         rows.Children.Clear()
@@ -120,9 +122,15 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
                                    Foreground = muted, FontSize = 12.0, Margin = Thickness(12.0, 0.0, 0.0, 0.0))
             Grid.SetColumn(amount, 1)
             content.Children.Add(amount)
-            let bar = ProgressBar(Minimum = 0.0, Maximum = float maxSize, Value = float size,
-                                  Foreground = (if openFolder.IsSome then primary else muted),
-                                  Height = 5.0, Margin = Thickness(0.0, 9.0, 0.0, 0.0), IsHitTestVisible = false)
+            // Two borders sharing the width: a list can have 200 of these, and a ProgressBar costs far more.
+            let share = float size / float maxSize |> max 0.0 |> min 1.0
+            let bar = Grid(Height = 5.0, Margin = Thickness(0.0, 9.0, 0.0, 0.0), IsHitTestVisible = false)
+            bar.ColumnDefinitions.Add(ColumnDefinition(share, GridUnitType.Star))
+            bar.ColumnDefinitions.Add(ColumnDefinition(1.0 - share, GridUnitType.Star))
+            let track = Border(Background = barTrack, CornerRadius = CornerRadius(2.5))
+            Grid.SetColumnSpan(track, 2)
+            bar.Children.Add(track)
+            bar.Children.Add(Border(Background = (if openFolder.IsSome then primary else muted), CornerRadius = CornerRadius(2.5)))
             Grid.SetRow(bar, 1)
             Grid.SetColumnSpan(bar, 2)
             content.Children.Add(bar)
@@ -133,7 +141,8 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
             row.Children.Add(body)
             match path with
             | Some value ->
-                let show = Button(Content = "…", Padding = Thickness(9.0), Margin = Thickness(4.0, 0.0, 0.0, 0.0), VerticalAlignment = VerticalAlignment.Center)
+                PageKit.pathMenu row (fun _ -> Some value) reportProblem
+                let show = Button(Content = "…", Theme = compactTheme, Padding = Thickness(9.0), Margin = Thickness(4.0, 0.0, 0.0, 0.0), VerticalAlignment = VerticalAlignment.Center)
                 ToolTip.SetTip(show, "Show in File Explorer")
                 show.Click.Add(fun _ -> reveal value)
                 Grid.SetColumn(show, 1)
@@ -174,6 +183,7 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
             scanButton.IsEnabled <- false
             folderButton.IsEnabled <- false
             drivePicker.IsEnabled <- false
+            refreshDrivesButton.IsEnabled <- false
             cancelButton.IsEnabled <- true
             progressBar.IsVisible <- true
             status.Text <- "Starting space map…"
@@ -202,13 +212,15 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
                                                     HorizontalContentAlignment = HorizontalAlignment.Stretch)
                                 ToolTip.SetTip(button, file.FullPath + "\nShow in File Explorer")
                                 button.Click.Add(fun _ -> reveal file.FullPath)
+                                PageKit.pathMenu button (fun _ -> Some file.FullPath) reportProblem
                                 bigRows.Children.Add(button)
                             if report.BigFiles.Length = 0 then
                                 bigRows.Children.Add(TextBlock(Text = "No readable files found.", Foreground = muted))
                             let p = report.Progress
                             status.Text <- sprintf "Mapped %s in %s files · %s unreadable entries · %s links skipped."
                                                (bytes p.Bytes) (p.Files.ToString("N0")) (p.SkippedEntries.ToString("N0")) (p.SkippedLinks.ToString("N0"))
-                            if p.SkippedEntries > 0L then status.Text <- status.Text + " Totals are incomplete."
+                            if p.SkippedEntries > 0L then
+                                incompleteBanner.Text <- sprintf "%s files or folders couldn't be read, so the sizes here are lower than what is really used." (p.SkippedEntries.ToString("N0"))
                             scanButton.Content <- "Rescan"
                             writeToLog ("Space map complete. " + status.Text)
                     with
@@ -227,6 +239,7 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
                     cancellation.Dispose()
                     if not disposed then
                         drivePicker.IsEnabled <- true
+                        refreshDrivesButton.IsEnabled <- true
                         folderButton.IsEnabled <- storage.CanPickFolder
                         scanButton.IsEnabled <- chosenFolder.IsSome || drivePicker.SelectedIndex >= 0
                         cancelButton.IsEnabled <- false
@@ -242,7 +255,7 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
                                        Foreground = muted, TextWrapping = TextWrapping.Wrap))
         layout.Children.Add(heading)
         let toolbar = WrapPanel(Orientation = Orientation.Horizontal, Margin = Thickness(0.0, 0.0, 0.0, 12.0))
-        for control in [ drivePicker :> Control; scanButton; cancelButton; folderButton ] do
+        for control in [ drivePicker :> Control; scanButton; cancelButton; folderButton; refreshDrivesButton ] do
             control.Margin <- Thickness(0.0, 0.0, 10.0, 8.0)
             toolbar.Children.Add(control)
         Grid.SetRow(toolbar, 1)
@@ -251,8 +264,10 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
         Grid.SetRow(sourceLabel, 2)
         layout.Children.Add(sourceLabel)
         status.Margin <- Thickness(0.0, 0.0, 0.0, 12.0)
-        Grid.SetRow(status, 3)
-        layout.Children.Add(status)
+        let statusRow = StackPanel()
+        statusRow.Children.AddRange [status :> Control; incompleteBanner.Control]
+        Grid.SetRow(statusRow, 3)
+        layout.Children.Add(statusRow)
         Grid.SetRow(progressBar, 4)
         layout.Children.Add(progressBar)
 
@@ -267,8 +282,6 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
         currentSize.Margin <- Thickness(8.0, 0.0, 0.0, 12.0)
         Grid.SetRow(currentSize, 2)
         folderPanel.Children.Add(currentSize)
-        let folderScroll = ScrollViewer(Content = rows, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                                        VerticalScrollBarVisibility = ScrollBarVisibility.Auto)
         Grid.SetRow(folderScroll, 3)
         folderPanel.Children.Add(folderScroll)
         panels.Children.Add(Border(Background = cardBrush, CornerRadius = CornerRadius(10.0), Padding = Thickness(14.0), Child = folderPanel))
@@ -291,27 +304,53 @@ type SpaceMapView(writeToLog: string -> unit, storage: IStorageProvider) as this
         this.Content <- layout
         clearResults()
 
-        let drives =
-            DriveInfo.GetDrives()
-            |> Array.choose (fun drive ->
-                try
-                    if drive.IsReady then
-                        let label = if String.IsNullOrWhiteSpace drive.VolumeLabel then drive.DriveType.ToString() else drive.VolumeLabel
-                        Some { Root = drive.RootDirectory.FullName
-                               Title = sprintf "%s  %s (%s free)" drive.Name label (bytes drive.AvailableFreeSpace) }
-                    else None
-                with _ -> None)
-        drivePicker.ItemsSource <- drives
-        drivePicker.SelectionChanged.Add(fun _ ->
-            if activeScan.IsNone then
+        // Set while the list of drives is replaced, which would otherwise clear the map.
+        let mutable listingDrives = false
+        let driveChanged () =
+            if activeScan.IsNone && not listingDrives then
                 chosenFolder <- None
                 clearResults()
                 sourceLabel.IsVisible <- false
                 scanButton.IsEnabled <- drivePicker.SelectedIndex >= 0
-                status.Text <- "Select Scan to map this drive.")
-        let systemRoot = Path.GetPathRoot(Environment.SystemDirectory)
-        drivePicker.SelectedIndex <- drives |> Array.tryFindIndex (fun drive -> drive.Root = systemRoot) |> Option.defaultValue (if drives.Length > 0 then 0 else -1)
-        scanButton.IsEnabled <- drivePicker.SelectedIndex >= 0
+                status.Text <- "Select Scan to map this drive."
+        drivePicker.SelectionChanged.Add(fun _ -> driveChanged ())
+        drivePicker.PlaceholderText <- "Finding drives..."
+        scanButton.IsEnabled <- false
+        let showDrives (drives: SpaceDrive array) =
+            drivePicker.PlaceholderText <- if drives.Length = 0 then "No drives found" else "Pick a drive"
+            let indexOf root = drives |> Array.tryFindIndex (fun drive -> drive.Root = root)
+            let kept = match drivePicker.SelectedItem with :? SpaceDrive as drive -> indexOf drive.Root | _ -> None
+            listingDrives <- true
+            drivePicker.ItemsSource <- drives
+            kept |> Option.iter (fun index -> drivePicker.SelectedIndex <- index)
+            listingDrives <- false
+            // Selecting another drive clears the map, so leave it alone if a folder was chosen meanwhile.
+            if kept.IsNone && activeScan.IsNone && chosenFolder.IsNone then
+                let systemRoot = Path.GetPathRoot(Environment.SystemDirectory)
+                drivePicker.SelectedIndex <- indexOf systemRoot |> Option.defaultValue (if drives.Length > 0 then 0 else -1)
+                driveChanged ()
+        // Off the UI thread: a sleeping or disconnected drive can take seconds to answer.
+        let listDrives () =
+          refreshDrivesButton.IsEnabled <- false
+          Task.Run(fun () ->
+            let drives =
+                try
+                    DriveInfo.GetDrives()
+                    |> Array.choose (fun drive ->
+                        try
+                            if drive.IsReady then
+                                let label = if String.IsNullOrWhiteSpace drive.VolumeLabel then drive.DriveType.ToString() else drive.VolumeLabel
+                                Some { Root = drive.RootDirectory.FullName
+                                       Title = sprintf "%s  %s (%s free)" drive.Name label (bytes drive.AvailableFreeSpace) }
+                            else None
+                        with _ -> None)
+                with _ -> [||]
+            Dispatcher.UIThread.Post(fun () ->
+                if not disposed then
+                    showDrives drives
+                    refreshDrivesButton.IsEnabled <- activeScan.IsNone)) |> ignore
+        listDrives ()
+        refreshDrivesButton.Click.Add(fun _ -> listDrives ())
         folderButton.IsEnabled <- storage.CanPickFolder
         scanButton.Click.Add(fun _ ->
             match chosenFolder, drivePicker.SelectedItem with

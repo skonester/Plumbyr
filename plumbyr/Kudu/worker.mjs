@@ -4,11 +4,34 @@ import { join } from 'node:path'
 
 const VERSION = 1
 
+// Kudu looks for Opera's caches directly in its Roaming folder. Opera keeps them in the Local
+// folder of the same name, and newer versions put them in Default there, like other browsers.
+function layouts(browser) {
+  if (browser.hasProfiles) return [browser]
+  const bases = [browser.base]
+  const { APPDATA, LOCALAPPDATA } = process.env
+  if (APPDATA && LOCALAPPDATA && browser.base.startsWith(APPDATA)) {
+    bases.push(LOCALAPPDATA + browser.base.slice(APPDATA.length))
+  }
+  return bases.flatMap((base) => [{ ...browser, base }, { ...browser, base, hasProfiles: true }])
+}
+
 async function measure(root) {
   let bytes = 0
   let files = 0
   let skipped = 0
   const pending = [root]
+  const addFile = async (path) => {
+    try {
+      const info = await lstat(path)
+      if (info.isFile()) {
+        bytes += info.size
+        files++
+      }
+    } catch {
+      skipped++
+    }
+  }
   while (pending.length) {
     const path = pending.pop()
     try {
@@ -16,7 +39,12 @@ async function measure(root) {
       if (info.isSymbolicLink()) {
         skipped++
       } else if (info.isDirectory()) {
-        for (const name of await readdir(path)) pending.push(join(path, name))
+        // Only plain files go straight to addFile; folders and possible links are checked above.
+        const plain = []
+        for (const entry of await readdir(path, { withFileTypes: true })) {
+          (entry.isFile() ? plain : pending).push(join(path, entry.name))
+        }
+        for (let i = 0; i < plain.length; i += 32) await Promise.all(plain.slice(i, i + 32).map(addFile))
       } else if (info.isFile()) {
         bytes += info.size
         files++
@@ -50,7 +78,7 @@ try {
   const targets = []
   const warnings = []
   const seen = new Set()
-  for (const browser of chromiumBrowsers(paths)) {
+  for (const browser of chromiumBrowsers(paths).flatMap(layouts)) {
     try {
       await readdir(browser.base)
     } catch (error) {

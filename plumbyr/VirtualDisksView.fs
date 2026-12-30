@@ -78,6 +78,7 @@ type VirtualDisksView(writeToLog: string -> unit, ?backend: VirtualDiskBackend, 
     let scanButton = PageKit.actionButton "Scan" "Primary"
     let compactButton = PageKit.actionButton "Compact selected" "Success"
     let table = PageKit.grid ()
+    let empty = PageKit.emptyBox ""
 
     let busy () = scanning || compacting || confirming
 
@@ -93,6 +94,11 @@ type VirtualDisksView(writeToLog: string -> unit, ?backend: VirtualDiskBackend, 
         compactButton.IsEnabled <- not (busy ()) && not chosen.IsEmpty
         compactButton.Content <- if chosen.IsEmpty then "Compact selected" else sprintf "Compact %s" (PageKit.plural chosen.Length "disk" "disks")
         status.Busy <- scanning || compacting
+        empty.IsVisible <- rows.IsEmpty
+        empty.Text <-
+            if scanning then "Scanning…"
+            elif scanned then "No WSL or Docker disks on this PC, so there is nothing to compact."
+            else "Select Scan to find WSL and Docker disk images."
         summary.Text <-
             if rows.IsEmpty then (if scanning then "Scanning…" elif scanned then "No WSL or Docker disks found." else "Not scanned yet.")
             else
@@ -224,8 +230,9 @@ type VirtualDisksView(writeToLog: string -> unit, ?backend: VirtualDiskBackend, 
             PageKit.heading "WSL & Docker"
                 "The disk images of your WSL distros and Docker Desktop grow as Linux writes and never shrink by themselves. Plumbyr reads each disk's block table to show what compacting gives back, without starting or stopping anything. Compacting stops Docker Desktop and shuts WSL down first; nothing inside the disks changes."
         let actions = PageKit.toolbar [scanButton; compactButton; summary]
-        this.Content <- PageKit.layout [heading; actions] status table
+        this.Content <- PageKit.layout [heading; actions] status (PageKit.withEmpty table empty)
 
+        PageKit.gridPathMenu table (function :? VirtualDiskRow as row -> Some row.Path | _ -> None) report
         scanButton.Click.Add(fun _ -> scan ())
         compactButton.Click.Add(fun _ -> compact ())
         refreshControls ()

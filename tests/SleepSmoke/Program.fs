@@ -270,6 +270,17 @@ let testProcessCancellation () =
                 child.WaitForExit(5000) |> ignore
     printfn "PASS: real collector cancellation stops parent/child, pre-cancellation starts nothing, exit/output are preserved, and inherited pipes cannot hang completion."
 
+let testExitedHandles () =
+    use child = Process.Start(ProcessStartInfo("ping.exe", "-n 60 127.0.0.1", UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true))
+    let handle = child.Handle
+    try
+        check (not (SleepPlatform.handleExited handle)) "A running process was taken for an exited one"
+    finally
+        child.Kill()
+        child.WaitForExit()
+    check (SleepPlatform.handleExited handle) "An exited process wasn't recognized by its handle"
+    printfn "PASS: an exited application is recognized by its own handle, not its reusable process ID."
+
 let testBundledSleepHelpers () =
     let repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
     let names = [ "SleepDebug.ps1"; "SystemHealth.ps1"; "SleepRecovery.ps1"; "QuickOff-LICENSE.txt" ]
@@ -311,6 +322,7 @@ let runTests () =
     testDiagnosticClose()
     testController()
     testEvents()
+    testExitedHandles()
     testBundledSleepHelpers()
     let fixture = Path.Combine(Path.GetTempPath(), "Plumbyr-sleep-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory(fixture) |> ignore
@@ -337,7 +349,7 @@ let runTests () =
         click (findButton "Start monitoring" view)
         Dispatcher.UIThread.RunJobs()
         check controller.Snapshot.Monitoring "Start button did not start monitoring"
-        let keyboard = descendants<CheckBox> view |> Seq.find (fun control -> string control.Content = "Keyboard")
+        let keyboard = descendants<ToggleSwitch> view |> Seq.find (fun control -> string control.OnContent = "Keyboard")
         keyboard.IsChecked <- Nullable<bool>(true)
         check (Array.contains "Keyboard" (SleepSettings.load settingsPath).WakeSources) "UI settings did not persist"
         let screenshotRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../.build"))
@@ -353,11 +365,38 @@ let runTests () =
         click (findButton "Sleep with QuickOff" view)
         Dispatcher.UIThread.RunJobs()
         check controller.Snapshot.Countdown.IsSome "UI countdown failed"
+        let banner = descendants<Synthora.Controls.Banner> view |> Seq.exactlyOne
+        check banner.IsVisible "The countdown banner is hidden"
+        use countdownFrame = window.CaptureRenderedFrame()
+        countdownFrame.Save(Path.Combine(screenshotRoot, "sleep-countdown.png"), PngBitmapEncoderOptions.Default)
         tabs.SelectedIndex <- 0
         Dispatcher.UIThread.RunJobs()
         click (findButton "Cancel sleep" view)
         Dispatcher.UIThread.RunJobs()
         check controller.Snapshot.Countdown.IsNone "Cancel was unavailable after tab change"
+        check (not banner.IsVisible) "The countdown banner outlived the countdown"
+        // Tool output must show again after the output timer has gone idle.
+        let timer =
+            typeof<SleepView>.GetFields(System.Reflection.BindingFlags.Instance ||| System.Reflection.BindingFlags.NonPublic)
+            |> Seq.pick (fun field -> match field.GetValue view with :? DispatcherTimer as timer -> Some timer | _ -> None)
+        // RunJobs doesn't fire timers; a real dispatcher loop does.
+        let waitUi label predicate =
+            waitUntil label (fun () ->
+                use slice = new CancellationTokenSource(20)
+                Dispatcher.UIThread.MainLoop slice.Token
+                predicate())
+        let shown () = messages |> Seq.filter (fun line -> line.Contains "Fixture tool output") |> Seq.length
+        check (not timer.IsEnabled) "The output timer ran with nothing to show"
+        platform.FinishTool 0
+        tabs.SelectedIndex <- 1
+        Dispatcher.UIThread.RunJobs()
+        for run in 1 .. 2 do
+            click (findButton "Collect diagnostics" view)
+            Dispatcher.UIThread.RunJobs()
+            check timer.IsEnabled "Tool output didn't start the output timer"
+            waitUi "tool output" (fun () -> shown () = run)
+            waitUi "idle output timer" (fun () -> not timer.IsEnabled && controller.Snapshot.Tool.IsNone)
+            Dispatcher.UIThread.RunJobs()
         check (not (Array.contains "quickoff" platform.Calls)) "UI test invoked power action"
         window.Close()
         printfn "PASS: settings persistence, corrupt-settings fallback, all five themed pages, two widths, Start and cross-tab countdown cancellation."

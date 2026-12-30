@@ -20,6 +20,8 @@ public sealed class StartupScanner(StartupCatalog catalog, AppCatalog apps)
     public StartupPlaces Places { get; internal init; } = StartupPlaces.Current();
     /// <summary>Task Scheduler's tasks as XML; tests hand in their own.</summary>
     internal Func<string?> TasksXml { get; init; } = LogonTasks.QueryXml;
+    /// <summary>Looking up each Store app's logo reads its folder; turn it off when no icon is shown.</summary>
+    public bool ResolveIcons { get; init; } = true;
     internal bool IncludeStoreApps { get; init; } = true;
 
     public IEnumerable<StartupItem> Scan(CancellationToken cancellation = default)
@@ -183,7 +185,7 @@ public sealed class StartupScanner(StartupCatalog catalog, AppCatalog apps)
                     Command = program ?? family,
                     ProgramPath = program,
                     AppFolder = PathUtil.Normalize(folder),
-                    IconPath = AppScanner.LogoPath(package),
+                    IconPath = ResolveIcons ? AppScanner.LogoPath(package) : null,
                     IsEnabled = state == 2,
                     AddedUtc = package.InstalledDate.UtcDateTime,
                     Known = known,

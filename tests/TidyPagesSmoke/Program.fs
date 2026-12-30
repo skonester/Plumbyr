@@ -10,6 +10,9 @@ open System.Threading.Tasks
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Headless
+open Avalonia.Input
+open Avalonia.Input.Platform
+open Avalonia.VisualTree
 open Avalonia.Interactivity
 open Avalonia.LogicalTree
 open Avalonia.Media
@@ -91,13 +94,35 @@ let startupPage () =
           SignIn = fun () -> [SignInProcess(steamPath, 1500L, 4L * 1024L * 1024L)] }
     use view = new StartupView(messages.Add, backend)
     let window = show view
+    let empty () = descendants<Synthora.Controls.EmptyBox> view |> Seq.exactlyOne
+    check ((empty()).IsVisible && (empty()).Text.Contains "Select Scan") "The unscanned page doesn't say what to do"
+    capture window "tidy-startup-empty.png"
     view.ScanIfNeeded()
     waitUntil "startup scan and measurement" (fun () -> saw messages "Startup scan complete")
     let rows = rowsOf<StartupRow> view
     check (rows.Length = 3) "Startup rows are missing"
+    check (not (empty()).IsVisible) "The empty message covers the list"
     check (rows[0].Name = "Steam" && rows[0].Memory <> "" && rows[0].Cpu = "1.2%") "Rows aren't sorted by measured memory"
     check ((rows |> Array.find (fun r -> r.Name = "Helper")).Memory = "Not running") "An unmeasured row should say it isn't running"
     let steamRow = rows |> Array.find (fun r -> r.Name = "Steam")
+    // Right-clicking a row offers its program's path.
+    let copied =
+        let cell = window.GetVisualDescendants() |> Seq.pick (function :? DataGridRow as row when obj.ReferenceEquals(row.DataContext, steamRow) -> Some row | _ -> None)
+        let opened = ResizeArray<MenuItem>()
+        use watching =
+            Avalonia.Controls.Primitives.Popup.IsOpenProperty.Changed.Subscribe(fun change ->
+                match change.Sender with
+                | :? Avalonia.Controls.Primitives.Popup as popup when popup.IsOpen ->
+                    match popup.Child with
+                    | :? MenuFlyoutPresenter as presenter -> opened.AddRange(presenter.Items |> Seq.cast<MenuItem>)
+                    | _ -> ()
+                | _ -> ())
+        cell.RaiseEvent(ContextRequestedEventArgs())
+        waitUntil "path menu" (fun () -> opened.Count = 2)
+        opened[0].RaiseEvent(RoutedEventArgs(MenuItem.ClickEvent))
+        Dispatcher.UIThread.RunJobs()
+        window.Clipboard.TryGetTextAsync().GetAwaiter().GetResult()
+    check (copied = steam.ProgramPath) "Copy path didn't copy the program's path"
     steamRow.Enabled <- false
     waitUntil "switch off" (fun () -> saw messages "Turned off Steam")
     check (not steamRow.Enabled && steamRow.CanSwitch && switched.Contains((steam.Id, false))) "Steam wasn't switched off"
@@ -133,6 +158,7 @@ let installedAppsPage () =
     let removed = ResizeArray<string>()
     let backend =
         { Scan = fun _ -> [solitaire; editor; browser], true
+          OpenLaunchHistorySetting = ignore
           Remove = fun app ->
             removed.Add(app.Id)
             Task.FromResult(
@@ -163,6 +189,30 @@ let installedAppsPage () =
     check ((rowsOf<AppRow> view |> Array.map (fun r -> r.Name)) = [| "Old Editor" |]) "Only the app not opened in 90 days should be listed; an open app never is"
     filter.SelectedIndex <- 0
     capture window "tidy-installed-apps.png"
+    // A PC that keeps no launch history says so only with the filter that needs it.
+    let settingOpened = ref false
+    use untracked = new InstalledAppsView(messages.Add, { backend with Scan = (fun _ -> [solitaire; editor], false); OpenLaunchHistorySetting = fun () -> settingOpened.Value <- true }, dialogs.Value)
+    let untrackedWindow = show untracked
+    untracked.ScanIfNeeded()
+    waitUntil "untracked scan" (fun () -> rowsOf<AppRow> untracked |> Array.length = 2)
+    let historyButton = buttonStarting "Open the Windows setting" untracked
+    check (not historyButton.IsVisible && descendants<Synthora.Controls.Banner> untracked |> Seq.isEmpty) "The launch history is mentioned before it matters"
+    (descendants<ComboBox> untracked |> Seq.find (fun c -> c.ItemCount = 3 && string (Seq.head (Seq.cast<obj> c.ItemsSource)) = "All apps")).SelectedIndex <- 2
+    Dispatcher.UIThread.RunJobs()
+    check historyButton.IsVisible "The launch history setting isn't offered"
+    click historyButton
+    check settingOpened.Value "The launch history setting didn't open"
+    let tips = ResizeArray<string>()
+    use watching =
+        Avalonia.Controls.Primitives.Popup.IsOpenProperty.Changed.Subscribe(fun change ->
+            match change.Sender with
+            | :? Avalonia.Controls.Primitives.Popup as popup when popup.IsOpen && not (isNull popup.Child) ->
+                popup.Child.GetLogicalDescendants() |> Seq.iter (function :? TextBlock as text -> tips.Add text.Text | _ -> ())
+            | _ -> ())
+    PageKit.tip untracked "Export finished"
+    waitUntil "pop-up message" (fun () -> tips.Contains "Export finished")
+    capture untrackedWindow "tidy-apps-untracked.png"
+    untrackedWindow.Close()
     noErrors messages "Installed apps"
     window.Close()
     printfn "PASS: Installed apps selects nothing for you, confirms, removes one at a time, reports failures and filters unused apps."

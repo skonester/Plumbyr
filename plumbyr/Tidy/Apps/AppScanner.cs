@@ -14,6 +14,9 @@ namespace Tidy.Core.Apps;
 /// </summary>
 public sealed class AppScanner(UserLocations locations, AppCatalog catalog)
 {
+    /// <summary>Looking up each Store app's logo reads its folder; turn it off when no icon is shown.</summary>
+    public bool ResolveIcons { get; init; } = true;
+
     public IEnumerable<InstalledApp> Scan(CancellationToken cancellation = default)
     {
         var history = LaunchHistory.Read(ShortcutIndex.Build());
@@ -94,7 +97,7 @@ public sealed class AppScanner(UserLocations locations, AppCatalog catalog)
                 InstalledUtc = package.InstalledDate.UtcDateTime,
                 LastUsedUtc = history.ForPackageFamily(package.Id.FamilyName),
                 InstallLocation = location,
-                IconPath = LogoPath(package),
+                IconPath = ResolveIcons ? LogoPath(package) : null,
                 Preinstalled = preinstalled,
                 PackageFamilyName = package.Id.FamilyName,
             };

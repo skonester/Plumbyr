@@ -1,9 +1,9 @@
 ; Inno Setup script for the Plumbyr installer.
 ; Wraps the single-file dist\win-x64\Plumbyr.exe produced by scripts\Publish.ps1.
-; Build: ISCC.exe /DAppVersion=1.0.6 installer\Plumbyr.iss
+; Build: ISCC.exe /DAppVersion=1.1.0 installer\Plumbyr.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.0.6"
+  #define AppVersion "1.1.0"
 #endif
 
 #define AppName "Plumbyr"

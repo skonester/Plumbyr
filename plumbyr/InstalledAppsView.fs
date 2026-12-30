@@ -1,6 +1,7 @@
 namespace WindowsCleaner
 
 open System
+open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 open Avalonia.Controls
@@ -14,15 +15,21 @@ type AppsBackend =
     { /// The removable apps, and whether Windows keeps the launch history "not opened in 90 days" needs.
       Scan: CancellationToken -> InstalledApp list * bool
       /// Removes one app the way Windows does: Store apps through the package manager, desktop apps by their own uninstaller.
-      Remove: InstalledApp -> Task<AppRemovalResult> }
+      Remove: InstalledApp -> Task<AppRemovalResult>
+      /// Opens the Windows Settings page with the launch history switch.
+      OpenLaunchHistorySetting: unit -> unit }
 
 module AppsBackend =
     let windows () =
         let remover = AppRemover(AppCatalog.Default)
         { Scan = fun ct ->
-            let scanner = AppScanner(UserLocations.Current(), AppCatalog.Default)
+            let scanner = AppScanner(UserLocations.Current(), AppCatalog.Default, ResolveIcons = false)
             scanner.Scan(ct) |> Seq.toList, AppScanner.IsLaunchTrackingEnabled()
-          Remove = fun app -> remover.RemoveAsync(app, CancellationToken.None) }
+          Remove = fun app -> remover.RemoveAsync(app, CancellationToken.None)
+          // By address: Windows 11 has renamed this page, so directions to it go out of date.
+          OpenLaunchHistorySetting = fun () ->
+            use _ = Process.Start(ProcessStartInfo("ms-settings:privacy-general", UseShellExecute = true))
+            () }
 
 type AppRow(app: InstalledApp, selectionChanged: unit -> unit) =
     inherit ObservableRow()
@@ -111,6 +118,10 @@ type InstalledAppsView(writeToLog: string -> unit, ?backend: AppsBackend, ?dialo
     let removeButton = PageKit.actionButton "Uninstall selected" "Error"
     let stopButton = PageKit.actionButton "Stop after current" ""
     let table = PageKit.grid ()
+    let empty = PageKit.emptyBox ""
+    // Only with the filter that needs the launch history; nothing else on the page does.
+    let historyButton = PageKit.actionButton "Open the Windows setting" ""
+    let mutable shownCount = 0
 
     let scanning () = scanCts.IsSome
     let busy () = scanning () || removing
@@ -122,7 +133,21 @@ type InstalledAppsView(writeToLog: string -> unit, ?backend: AppsBackend, ?dialo
     let selected () = rows |> List.filter (fun r -> r.Selected && r.CanSelect)
     let remaining () = rows |> List.filter (fun r -> not r.IsRemoved)
 
+    let historyMissing () = scanned && filter.SelectedIndex = 2 && not trackingEnabled
+
+    let updateEmpty () =
+        historyButton.IsVisible <- historyMissing ()
+        empty.IsVisible <- (shownCount = 0)
+        empty.Text <-
+            if scanning () then "Scanning…"
+            elif not scanned then "Select Scan to list the apps you can remove."
+            elif rows.IsEmpty then "No removable apps found."
+            elif historyMissing () then
+                "Windows isn't recording which apps you open, so Plumbyr can't tell which are unused.\nTo use this filter, turn on the switch to improve Start and search results. Windows records from then on."
+            else "Nothing matches. Clear the search or choose All apps."
+
     let refreshControls () =
+        updateEmpty ()
         let chosen = selected ()
         scanButton.IsEnabled <- not (busy ())
         safeButton.IsEnabled <- not (busy ()) && rows |> List.exists (fun r -> r.IsSafeExtra && r.CanSelect)
@@ -169,9 +194,9 @@ type InstalledAppsView(writeToLog: string -> unit, ?backend: AppsBackend, ?dialo
             | 2 -> shown |> List.sortWith (fun a b -> byName.Compare(a.Name, b.Name))
             | _ -> shown |> List.sortWith (fun a b -> match compare b.SizeBytes a.SizeBytes with 0 -> byName.Compare(a.Name, b.Name) | c -> c)
         table.ItemsSource <- List.toArray ordered
+        shownCount <- ordered.Length
+        updateEmpty ()
         updateSummary ()
-        if filter.SelectedIndex = 2 && not trackingEnabled && scanned then
-            report "Windows isn't keeping a launch history (Settings > Privacy & security > General > \"Let Windows improve Start and search results by tracking app launches\"), so unused apps can't be told apart."
 
     let scan () =
         if not (busy ()) && not disposed then
@@ -280,7 +305,7 @@ type InstalledAppsView(writeToLog: string -> unit, ?backend: AppsBackend, ?dialo
         table.Columns.Add(PageKit.textColumn "Size" "Size" 90.0 "SizeBytes")
         table.Columns.Add(PageKit.textColumn "Last used" "Usage" 170.0 "LastUsedSort")
         table.Columns.Add(PageKit.textColumn "Installed" "Installed" 95.0 "InstalledSort")
-        table.Columns.Add(PageKit.textColumn "Advice" "Advice" 115.0 "")
+        table.Columns.Add(PageKit.tagColumn "Advice" "Advice" 140.0 PageKit.adviceColor)
         table.Columns.Add(PageKit.textColumn "Status" "Status" 190.0 "")
         table.Columns.Add(PageKit.wrapColumn "About" "Explanation" 320.0)
         table.Columns.Add(PageKit.textColumn "Version" "Version" 110.0 "")
@@ -289,8 +314,8 @@ type InstalledAppsView(writeToLog: string -> unit, ?backend: AppsBackend, ?dialo
             PageKit.heading "Installed apps"
                 "Preinstalled extras that came with Windows or your PC, and apps you haven't opened in a while. Store apps are removed for your account; desktop apps run their own uninstaller. Nothing is selected for you."
         let actions = PageKit.toolbar [scanButton; safeButton; clearButton; removeButton; stopButton; selection]
-        let filters = PageKit.toolbar [search; filter; sort; summary]
-        this.Content <- PageKit.layout [heading; actions; filters] status table
+        let filters = PageKit.toolbar [search; filter; sort; historyButton; summary]
+        this.Content <- PageKit.layout [heading; actions; filters] status (PageKit.withEmpty table empty)
 
         scanButton.Click.Add(fun _ -> scan ())
         safeButton.Click.Add(fun _ ->
@@ -301,6 +326,9 @@ type InstalledAppsView(writeToLog: string -> unit, ?backend: AppsBackend, ?dialo
             for row in rows do row.Selected <- false
             refreshControls ())
         removeButton.Click.Add(fun _ -> uninstall ())
+        historyButton.Click.Add(fun _ ->
+            try backend.OpenLaunchHistorySetting()
+            with ex -> report ("[ERROR] Could not open Windows Settings: " + ex.Message))
         stopButton.Click.Add(fun _ ->
             stopRequested <- true
             refreshControls ()

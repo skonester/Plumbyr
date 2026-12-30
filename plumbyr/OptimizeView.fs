@@ -3,6 +3,7 @@ namespace WindowsCleaner
 open System
 open System.Collections.Generic
 open System.Threading
+open System.Threading.Tasks
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Layout
@@ -19,18 +20,20 @@ open Synthora.Overlays
 type OptimizeView(writeToLog: string -> unit) as this =
     inherit UserControl()
 
+    // Task state belongs to the UI thread; workers only see their CancellationToken.
     let mutable activeCts : CancellationTokenSource option = None
+    let mutable confirming = false
+    let mutable disposed = false
+    let mutable closeWhenDone : (unit -> unit) option = None
 
     // ----- theme resources (Synthora; app runs Dark-only so a static lookup is fine) -----
-    let brush (key: string) = Application.Current.FindResource(key) :?> IBrush
-    // Matches Plumbyr's near-black window background elsewhere in the app.
-    let cardBg = SolidColorBrush.Parse("#121212") :> IBrush
+    let brush = PageKit.brush
+    let cardBg = PageKit.cardBackground ()
     let textLow = brush "ThemeForegroundLowBrush"
     let primary = brush "PrimaryBrush"
     let success = brush "SuccessBrush"
     let warning = brush "WarningBrush"
     let error   = brush "ErrorBrush"
-    let solidButtonTheme = Application.Current.FindResource("SolidButtonTheme") :?> ControlTheme
 
     // ----- UI controls -----
     let itemsList = StackPanel(Spacing = 6.0)
@@ -48,8 +51,18 @@ type OptimizeView(writeToLog: string -> unit) as this =
         CheckBox(Content = "Create a restore point first",
                  IsChecked = Nullable<bool>(true))
 
+    let restoreBanner = PageKit.warningBanner "No restore point was created"
+    let showRestoreBanner (text: string) = Dispatcher.UIThread.Post(fun () -> if not disposed then restoreBanner.Text <- text)
+
     let selectionTxt =
         TextBlock(Foreground = textLow, FontSize = 12.0)
+
+    // Everything that starts a task or changes what one would do; disabled while one runs.
+    let taskControls = ResizeArray<Control>([ restoreFirstBox :> Control ])
+    let cancelBtn =
+        Button(Content = "Cancel", Height = 52.0, IsEnabled = false,
+               HorizontalAlignment = HorizontalAlignment.Stretch,
+               FontWeight = FontWeight.Bold, FontSize = 15.0, Theme = PageKit.buttonTheme false)
 
     // Per-item checkbox and result line, keyed by Optimization.Key.
     let checks  = Dictionary<string, CheckBox>()
@@ -88,23 +101,45 @@ type OptimizeView(writeToLog: string -> unit) as this =
         for o in OptimizeService.optimizations do
             checks[o.Key].IsChecked <- Nullable<bool>(pick o)
 
-    let isBusy () = activeCts.IsSome
+    let isBusy () = activeCts.IsSome || confirming
 
-    let runTask (label: string) (work: CancellationToken -> unit) =
-        if isBusy() then
+    let refreshControls () =
+        for control in taskControls do control.IsEnabled <- not (isBusy())
+        cancelBtn.IsEnabled <- activeCts |> Option.exists (fun cts -> not cts.IsCancellationRequested)
+
+    let cancelActive () =
+        activeCts |> Option.iter (fun cts ->
+            cts.Cancel()
+            refreshControls()
+            logAndStatus "Stopping after the current step finishes. Remaining optimizations will be skipped.")
+
+    /// Runs work on the thread pool; it returns the status line to finish with.
+    let runTask (label: string) (work: CancellationToken -> string) =
+        if disposed then ()
+        elif isBusy() then
             logAndStatus "A task is already running. Cancel it first."
         else
             let cts = new CancellationTokenSource()
             activeCts <- Some cts
-            Dispatcher.UIThread.Post(fun () ->
-                progressBar.IsVisible <- true
-                progressBar.Value     <- 0.0)
+            progressBar.IsVisible <- true
+            progressBar.Value     <- 0.0
+            restoreBanner.Text    <- ""
+            refreshControls()
             logAndStatus (sprintf "--> Starting: %s" label)
-            ThreadPool.QueueUserWorkItem(fun _ ->
-                try work cts.Token
-                with ex -> logAndStatus (sprintf "[ERROR] %s: %s" label ex.Message)
-                activeCts <- None
-                Dispatcher.UIThread.Post(fun () -> progressBar.IsVisible <- false)
+            Task.Run(fun () ->
+                let message =
+                    try work cts.Token
+                    with ex -> sprintf "[ERROR] %s: %s" label ex.Message
+                Dispatcher.UIThread.Post(fun () ->
+                    activeCts <- None
+                    cts.Dispose()
+                    if not disposed then
+                        progressBar.IsVisible <- false
+                        refreshControls()
+                        logAndStatus message
+                    let close = closeWhenDone
+                    closeWhenDone <- None
+                    close |> Option.iter (fun close -> close()))
             ) |> ignore
 
     // Applies items in order, marking each card as it goes. Every item is isolated:
@@ -112,9 +147,12 @@ type OptimizeView(writeToLog: string -> unit) as this =
     let applyItems (items: Optimization list) (createRestorePoint: bool) (ct: CancellationToken) =
         writeToLog "========== WINDOWS OPTIMIZATION =========="
         writeToLog (sprintf "OS: %s" (OptimizeService.windowsInfo()))
+        let mutable restoreFailed = false
         if createRestorePoint then
             setStatus "Creating restore point..."
             if not (DriverService.createRestorePoint "Plumbyr optimization" writeToLog) then
+                restoreFailed <- true
+                showRestoreBanner "Windows couldn't create one, so System Restore can't undo the changes from this run. The activity log in Command Center has the reason."
                 writeToLog "Restore point not created — continuing with optimizations."
         let total = items.Length
         let mutable applied = 0
@@ -142,11 +180,10 @@ type OptimizeView(writeToLog: string -> unit) as this =
                     setResult item.Key (sprintf "⚠ Error — %s" reason) error
                     writeToLog (sprintf "  ⚠ error: %s" reason)
         setProgress total total
-        let summary =
-            sprintf "Optimization finished: %d applied, %d unavailable, %d failed%s."
-                applied protectedCount failed
-                (if ct.IsCancellationRequested then " (cancelled)" else "")
-        logAndStatus summary
+        sprintf "Optimization finished: %d applied, %d unavailable, %d failed%s.%s"
+            applied protectedCount failed
+            (if ct.IsCancellationRequested then " (cancelled)" else "")
+            (if restoreFailed then " No restore point was created; see the activity log in Command Center." else "")
 
     // ----- build UI -----
 
@@ -168,6 +205,7 @@ type OptimizeView(writeToLog: string -> unit) as this =
                 let cb = CheckBox(Content = textStack, IsChecked = Nullable<bool>(o.SafeDefault))
                 cb.IsCheckedChanged.Add(fun _ -> updateSelection())
                 checks[o.Key]  <- cb
+                taskControls.Add(cb)
                 results[o.Key] <- result
                 card.Child <- cb
                 itemsList.Children.Add(card)
@@ -181,15 +219,15 @@ type OptimizeView(writeToLog: string -> unit) as this =
                 Button(Content = text, Height = 52.0,
                        HorizontalAlignment = HorizontalAlignment.Stretch,
                        FontWeight = FontWeight.Bold, FontSize = 15.0,
-                       Theme = solidButtonTheme)
+                       Theme = PageKit.buttonTheme (variant <> ""))
             if variant <> "" then btn.Classes.Add(variant)
             btn
 
         let applyBtn    = mkBtn "Apply selected"     "Success"
-        let safeBtn     = mkBtn "Mark safe defaults" "Primary"
+        let safeBtn     = mkBtn "Mark safe defaults" ""
         let noneBtn     = mkBtn "Select none"        ""
         let restoreBtn  = mkBtn "Restore point"      ""
-        let cancelBtn   = mkBtn "Cancel"             "Error"
+        taskControls.AddRange [applyBtn :> Control; safeBtn; noneBtn; restoreBtn]
 
         let infoPanel = Border(Background = cardBg, CornerRadius = CornerRadius(8.0), Padding = Thickness(16.0))
         let infoStack = StackPanel(Spacing = 8.0)
@@ -216,10 +254,14 @@ type OptimizeView(writeToLog: string -> unit) as this =
                                         FontSize     = 14.0,
                                         Foreground   = textLow,
                                         TextWrapping = TextWrapping.Wrap))
+        restoreBanner.Control.Margin <- Thickness(0.0, 10.0, 0.0, 0.0)
+        heading.Children.Add(restoreBanner.Control)
 
-        let body = Grid(ColumnDefinitions = ColumnDefinitions("*,320"))
+        let body = Grid(ColumnDefinitions = ColumnDefinitions("*,280"))
         Grid.SetColumn(scroll, 0);      body.Children.Add(scroll)
-        Grid.SetColumn(actionPanel, 1); body.Children.Add(actionPanel)
+        // Scrolls in a short window, so Cancel is never cut off.
+        let actionScroll = ScrollViewer(Content = actionPanel)
+        Grid.SetColumn(actionScroll, 1); body.Children.Add(actionScroll)
 
         let root = Grid(RowDefinitions = RowDefinitions("Auto,*"), Margin = Thickness(30.0))
         Grid.SetRow(heading, 0); root.Children.Add(heading)
@@ -236,33 +278,58 @@ type OptimizeView(writeToLog: string -> unit) as this =
             let items = selected()
             if items.IsEmpty then
                 setStatus "Select at least one optimization to apply."
-            elif not (isBusy()) then
-                async {
-                    let! result =
-                        AlertDialog.ShowAsync(
-                            sprintf "This will change %d Windows setting(s). Changes can be undone with the system restore point." items.Length,
-                            "Confirm Optimization",
-                            DialogButton.YesNo,
-                            IconType.Warning) |> Async.AwaitTask
-                    if result = DialogResult.Yes then
-                        for o in OptimizeService.optimizations do setResult o.Key "" textLow
-                        let createRestorePoint = isChecked restoreFirstBox
-                        runTask "Windows Optimization" (applyItems items createRestorePoint)
-                } |> Async.StartImmediate
+            elif isBusy() then
+                setStatus "A task is already running. Cancel it first."
             else
-                setStatus "A task is already running. Cancel it first.")
+                let createRestorePoint = isChecked restoreFirstBox
+                let restoreNote =
+                    if createRestorePoint then
+                        "Plumbyr will ask Windows for a restore point first. If Windows can't create one, the changes are made anyway, without a restore point to go back to."
+                    else
+                        "No restore point will be created, so these changes can't be undone with System Restore."
+                confirming <- true
+                refreshControls()
+                task {
+                    let! approved = task {
+                        try
+                            try
+                                let! result =
+                                    AlertDialog.ShowAsync(
+                                        sprintf "This will change %d Windows setting(s).\n\n%s" items.Length restoreNote,
+                                        "Confirm Optimization",
+                                        DialogButton.YesNo,
+                                        IconType.Warning)
+                                return result = DialogResult.Yes
+                            with ex ->
+                                logAndStatus ("[ERROR] Could not confirm the optimization: " + ex.Message)
+                                return false
+                        finally
+                            confirming <- false
+                            refreshControls() }
+                    if approved && not disposed then
+                        for o in OptimizeService.optimizations do setResult o.Key "" textLow
+                        runTask "Windows Optimization" (applyItems items createRestorePoint)
+                } |> ignore)
 
         restoreBtn.Click.Add(fun _ ->
             runTask "Create Restore Point" (fun _ ->
                 if DriverService.createRestorePoint "Plumbyr optimization" writeToLog then
-                    setStatus "Restore point created successfully."
+                    "Restore point created successfully."
                 else
-                    setStatus "Failed to create restore point. See Command Center log."))
+                    showRestoreBanner "Windows couldn't create one. Check that System Protection is on for your Windows drive; the activity log in Command Center has the reason."
+                    "Failed to create restore point. See the activity log in Command Center."))
 
-        cancelBtn.Click.Add(fun _ ->
-            match activeCts with
-            | Some cts ->
-                cts.Cancel()
-                logAndStatus "[CANCELLED] Remaining optimizations will be skipped."
-            | None ->
-                setStatus "No active task to cancel.")
+        cancelBtn.Click.Add(fun _ -> cancelActive())
+
+    /// False while a task runs: it stops after the current step, then <paramref name="close"/> is called.
+    member _.TryClose(close: unit -> unit) =
+        if activeCts.IsSome then
+            closeWhenDone <- Some close
+            cancelActive()
+            false
+        else true
+
+    interface IDisposable with
+        member _.Dispose() =
+            disposed <- true
+            activeCts |> Option.iter (fun cts -> cts.Cancel())

@@ -4,6 +4,7 @@ open System
 open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
+open System.Threading
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Layout
@@ -16,17 +17,22 @@ open Synthora.Overlays
 type SleepView(controller: SleepController, writeToLog: string -> unit, settingsPath: string) as this =
     inherit UserControl()
 
-    let textLow = Application.Current.FindResource("ThemeForegroundLowBrush") :?> IBrush
-    let primary = Application.Current.FindResource("PrimaryBrush") :?> IBrush
-    let buttonTheme = Application.Current.FindResource("SolidButtonTheme") :?> ControlTheme
+    let textLow = PageKit.brush "ThemeForegroundLowBrush"
+    let primary = PageKit.brush "PrimaryBrush"
     let mutable disposed = false
     let mutable loading = true
-    let checks = ResizeArray<CheckBox>()
+    let checks = ResizeArray<ToggleSwitch>()
     let status = TextBlock(TextWrapping = TextWrapping.Wrap, FontSize = 13.0, Foreground = textLow)
-    let monitor = Button(Content = "Start monitoring", Theme = buttonTheme)
-    let cancel = Button(Content = "Cancel sleep", Theme = buttonTheme, IsVisible = false)
-    let cancelReport = Button(Content = "Cancel diagnostics", Theme = buttonTheme, IsVisible = false)
-    let quick = Button(Content = "Sleep with QuickOff", Theme = buttonTheme)
+    let countdownBanner = PageKit.warningBanner "Your PC is about to sleep"
+    let button text = Button(Content = text, Theme = PageKit.buttonTheme false)
+    let mainButton text variant =
+        let control = Button(Content = text, Theme = PageKit.buttonTheme true)
+        control.Classes.Add(variant)
+        control
+    let monitor = mainButton "Start monitoring" "Primary"
+    let cancel = mainButton "Cancel sleep" "Error"
+    let cancelReport = button "Cancel diagnostics"
+    let quick = mainButton "Sleep with QuickOff" "Primary"
     let delay = ComboBox(ItemsSource = [| "5 seconds"; "15 seconds"; "30 seconds" |], SelectedIndex = 0, MinWidth = 160.0)
     let lidDelay = NumericUpDown(Minimum = 0M, Maximum = 3600M,
                                 Value = Nullable<decimal>(40M), Increment = 5M, Width = 130.0)
@@ -34,25 +40,31 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
                          MinHeight = 180.0, MaxHeight = 300.0, FontFamily = FontFamily("Consolas"), IsVisible = false)
     let toolButtons = ResizeArray<Button>()
     let startup = CheckBox(Content = "Launch Plumbyr and start sleep monitoring at sign-in")
+    // Set once the user changes the box, so the slower query of the current state can't undo it.
+    let mutable startupTouched = false
     let outputQueue = ConcurrentQueue<string>()
+    // Runs only while there is output to show.
+    let mutable outputTimerWanted = 0
     let outputTimer = DispatcherTimer(Interval = TimeSpan.FromMilliseconds(100.0))
 
     let paragraph text = TextBlock(Text = text, Foreground = textLow, FontSize = 13.0, TextWrapping = TextWrapping.Wrap)
     let heading text = TextBlock(Text = text, FontSize = 20.0, FontWeight = FontWeight.Bold)
     let panel () = StackPanel(Spacing = 16.0, Margin = Thickness(0.0, 20.0, 0.0, 10.0))
-    let button text = Button(Content = text, Theme = buttonTheme)
     let check text value =
-        let control = CheckBox(Content = text, IsChecked = Nullable<bool>(value))
+        let control = PageKit.toggle text value
         checks.Add(control)
         control
-    let checked' (control: CheckBox) = control.IsChecked.GetValueOrDefault()
+    let checked' (control: Avalonia.Controls.Primitives.ToggleButton) = control.IsChecked.GetValueOrDefault()
 
     let render (state: SleepSnapshot) =
         if not disposed then
-            status.Text <-
+            status.Text <- state.Status
+            // The banner says it instead.
+            status.IsVisible <- state.Countdown.IsNone
+            countdownBanner.Text <-
                 match state.Countdown with
-                | Some seconds -> sprintf "QuickOff sleep in %d seconds. Cancel sleep is available on every tab and in the sidebar." seconds
-                | None -> state.Status
+                | Some seconds -> sprintf "QuickOff runs in %d seconds. Cancel sleep is available on every tab and in the sidebar." seconds
+                | None -> ""
             monitor.Content <- if state.Monitoring then "Pause monitoring" else "Start monitoring"
             let busy = state.Tool.IsSome || state.QuickOffRunning || state.Countdown.IsSome
             monitor.IsEnabled <- not busy && not state.Closing
@@ -80,7 +92,11 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
                 output.CaretIndex <- output.Text.Length
 
     // A burst of report tables must not flood the dispatcher ahead of Close/Cancel.
-    let appendOutput line = outputQueue.Enqueue(line)
+    // Called from any thread; the first line after a quiet period starts the timer.
+    let appendOutput line =
+        outputQueue.Enqueue(line)
+        if Interlocked.CompareExchange(&outputTimerWanted, 1, 0) = 0 then
+            Dispatcher.UIThread.Post(fun () -> if not disposed then outputTimer.Start())
 
     let runTool tool =
         outputQueue.Clear()
@@ -89,8 +105,15 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
         if not (controller.RunTool(tool, appendOutput)) then status.Text <- "Finish or cancel the current sleep action first."
 
     do
-        outputTimer.Tick.Add(fun _ -> flushOutput())
-        outputTimer.Start()
+        cancel.IsVisible <- false
+        cancelReport.IsVisible <- false
+        outputTimer.Tick.Add(fun _ ->
+            flushOutput()
+            if outputQueue.IsEmpty then
+                outputTimer.Stop()
+                Interlocked.Exchange(&outputTimerWanted, 0) |> ignore
+                // A line queued before the flag was cleared didn't start the timer itself.
+                if not outputQueue.IsEmpty && Interlocked.CompareExchange(&outputTimerWanted, 1, 0) = 0 then outputTimer.Start())
         let settings =
             try SleepSettings.load settingsPath
             with ex ->
@@ -103,7 +126,7 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
         let keep = check "Return to sleep after a blocked wake event" settings.KeepSleep
         let suspend = check "Suspend background applications while sleeping" settings.SuspendProcesses
         let devices = check "Disable devices excluded by allowed wake sources while sleeping" settings.DisableDevices
-        let log = check "Log wake and power events in Command Center" settings.WakeLog
+        let log = check "Log wake and power events in the activity log" settings.WakeLog
         behavior.Children.AddRange [keep; suspend; devices; log]
         behavior.Children.Add(paragraph "Applications and input devices are restored on resume, Pause, or exit. Device control may disconnect network and Bluetooth devices. Use the power button to wake the PC.")
         behavior.Children.Add(heading "Allowed wake sources")
@@ -119,6 +142,7 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
         lidRow.Children.Add(lidDelay)
         behavior.Children.Add(lidRow)
         behavior.Children.Add(startup)
+        startup.Click.Add(fun _ -> startupTouched <- true)
         let applySettings () =
             if not loading then
                 let value = {
@@ -141,7 +165,7 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
             async {
                 try
                     let! code = SleepPlatform.setStartup enabled appendOutput |> Async.AwaitTask
-                    status.Text <- if code = 0 then "Sign-in preference saved." else "Could not change sign-in preference; see Command Center."
+                    status.Text <- if code = 0 then "Sign-in preference saved." else "Could not change sign-in preference; see the activity log in Command Center."
                 with ex -> status.Text <- "Could not change sign-in preference: " + ex.Message
                 startupButton.IsEnabled <- true
             } |> Async.StartImmediate)
@@ -149,7 +173,7 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
         let diagnostics = panel()
         diagnostics.Children.Add(heading "Find out what interrupts sleep")
         diagnostics.Children.Add(paragraph "Collect power settings, wake sources, drivers, recent system events, a sleep study (where supported), and a 60-second energy analysis. Collection takes at least 60 seconds. Cancel diagnostics or close Plumbyr to stop collection; partial reports are kept.")
-        let collect = button "Collect diagnostics"
+        let collect = mainButton "Collect diagnostics" "Primary"
         toolButtons.Add(collect)
         collect.Click.Add(fun _ -> runTool Diagnostics)
         diagnostics.Children.Add(collect)
@@ -158,7 +182,7 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
         health.Children.Add(heading "Check and repair Windows")
         health.Children.Add(paragraph "Check runs DISM CheckHealth and ScanHealth, then SFC verification. Repair also runs DISM RestoreHealth and SFC /scannow. Repair can replace Windows files and download repair content. Leave Windows tools running until they finish.")
         let healthActions = WrapPanel(Orientation = Orientation.Horizontal)
-        let healthCheck = button "Check Windows"
+        let healthCheck = mainButton "Check Windows" "Primary"
         let repair = button "Repair Windows"
         toolButtons.Add(healthCheck)
         toolButtons.Add(repair)
@@ -196,7 +220,7 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
         cancel.Click.Add(fun _ -> controller.CancelSleep() |> ignore)
         cancelReport.Click.Add(fun _ -> controller.CancelDiagnostics() |> ignore)
 
-        let tabs = TabControl()
+        let tabs = TabControl(Theme = PageKit.theme "SegmentedTabControlTheme")
         for title, content in [ "Sleep settings", behavior; "Diagnostics", diagnostics; "System health", health
                                 "Sleep mode", modes; "QuickOff sleep", quickPage ] do
             tabs.Items.Add(TabItem(Header = title, Content = ScrollViewer(Content = content))) |> ignore
@@ -204,7 +228,9 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
         title.Children.Add(TextBlock(Text = "Sleep", FontSize = 32.0, FontWeight = FontWeight.Black))
         title.Children.Add(paragraph "Goodnight's sleep controls and diagnostics, built into Plumbyr.")
         let actions = WrapPanel(Orientation = Orientation.Horizontal)
+        monitor.Margin <- Thickness(0.0, 0.0, 8.0, 0.0)
         actions.Children.AddRange [monitor; cancel; cancelReport]
+        title.Children.Add(countdownBanner.Control)
         title.Children.Add(actions)
         title.Children.Add(status)
         let reports = button "Open sleep reports"
@@ -224,7 +250,7 @@ type SleepView(controller: SleepController, writeToLog: string -> unit, settings
         render controller.Snapshot
 
     member _.Controller = controller
-    member _.SetStartupState(enabled) = startup.IsChecked <- Nullable<bool>(enabled)
+    member _.SetStartupState(enabled) = if not startupTouched then startup.IsChecked <- Nullable<bool>(enabled)
     interface IDisposable with
         member _.Dispose() =
             flushOutput()

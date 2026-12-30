@@ -7,6 +7,7 @@ open System.Diagnostics
 open System.IO
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Layout
@@ -15,6 +16,7 @@ open Avalonia.Media.Imaging
 open Avalonia.Platform.Storage
 open Avalonia.Threading
 open ByteSizeLib
+open Synthora.Controls
 
 type private RecoveryResultRow =
     { File: RecoveryFile; Root: Grid; Check: CheckBox; Description: TextBlock
@@ -48,8 +50,8 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
     let mutable unreadable = 0L
     let mutable closeAfterRecovery: (unit -> unit) option = None
     let bytes size = ByteSize.FromBytes(float size).ToString()
-    let muted = SolidColorBrush.Parse("#a8a8b2")
-    let primary = SolidColorBrush.Parse("#a78bfa")
+    let muted = PageKit.brush "ThemeForegroundLowBrush"
+    let primary = PageKit.brush "PrimaryBrush"
     let text (value: string) = TextBlock(Text = value, TextWrapping = TextWrapping.Wrap)
     let button value = Button(Content = value, Padding = Thickness(12.0, 8.0))
     let sourcesPage = UserControl()
@@ -76,15 +78,18 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
     let selectionInfo = text "0 files found"
     let rows = StackPanel(Name = "RecoveryFileRows", Spacing = 5.0)
     let fileScroll = ScrollViewer(Name = "RecoveryFileScroll", Content = rows)
-    let emptyFiles = text "Files will appear here during a scan. You can stop scanning and keep the results."
-    let previous = button "Previous"
-    let next = button "Next"
-    let pageInfo = text ""
+    let emptyFiles = PageKit.emptyBox ""
+    let emptySources = PageKit.emptyBox "Select Refresh to list connected drives, or open a disk image."
+    let mountedBanner = PageKit.warningBanner "This drive is in use"
+    let driveBanner = PageKit.infoBanner "Save to a different physical drive"
+    let incompleteBanner = PageKit.warningBanner "These results are incomplete"
+    let pages = Pagination(PageSize = 100, ShowTotalItemCount = false, ShowPageSizeSelector = false, VerticalAlignment = VerticalAlignment.Center)
+    // Set while render moves the pager itself, so only the user's page changes render again.
+    let mutable syncingPages = false
     let details = text "Choose a file to see its details and picture preview."
     let previewStatus = text ""
     let preview = Image(MaxHeight = 240.0, Stretch = Stretch.Uniform)
     let mutable drainScheduled = 0
-    let mutable drainTimer: System.Threading.Timer option = None
 
     let setStatus value =
         sourceStatus.Text <- value
@@ -243,7 +248,10 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
                 rows.Children.Remove(viewportRows[index].Root) |> ignore
                 viewportRows.Remove(index) |> ignore
         if desired.Length = 0 then
-            emptyFiles.Text <- if files.Count = 0 then "Files will appear here during a scan. You can stop scanning and keep the results." else "No files match these filters."
+            emptyFiles.Text <-
+                if files.Count > 0 then "No files match. Clear the search or choose All files."
+                elif scanning then "Files appear here as they are found. You can stop and keep the results."
+                else "No files yet. Choose a drive in Sources and start scanning."
             if not (rows.Children.Contains(emptyFiles)) then rows.Children.Add(emptyFiles)
         else
             rows.Children.Remove(emptyFiles) |> ignore
@@ -260,9 +268,11 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
                 if position < 0 then rows.Children.Insert(index, row.Root)
                 elif position <> index then rows.Children.Move(position, index)
                 patchRow row
-        previous.IsEnabled <- page > 0
-        next.IsEnabled <- (page + 1) * 100 < matching.Count
-        pageInfo.Text <- sprintf "Page %d of %d" (page + 1) (max 1 ((matching.Count + 99) / 100))
+        syncingPages <- true
+        pages.TotalItemCount <- matching.Count
+        pages.PageIndex <- page
+        pages.IsVisible <- matching.Count > 100
+        syncingPages <- false
         updateControls()
 
     let applyEvent (value: JsonElement) =
@@ -298,19 +308,27 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
             if message.Generation = client.Generation then applyEvent message.Payload
         if dirty then dirty <- false; render()
 
-    let scheduleDrain () =
-        if Interlocked.CompareExchange(&drainScheduled, 1, 0) = 0 then
-            Dispatcher.UIThread.Post((fun () ->
-                try if not disposed then drain()
-                finally Interlocked.Exchange(&drainScheduled, 0) |> ignore), DispatcherPriority.Background)
+    /// Drains the queue 100 ms from now, once for however many events arrive by then. Called from
+    /// any thread after queueing an event; with no events, nothing is scheduled.
+    let rec scheduleDrain () =
+        if not disposed && Interlocked.CompareExchange(&drainScheduled, 1, 0) = 0 then
+            Task.Delay(100).ContinueWith(fun (_: Task) ->
+                Dispatcher.UIThread.Post((fun () ->
+                    try if not disposed then drain()
+                    finally
+                        Interlocked.Exchange(&drainScheduled, 0) |> ignore
+                        // Left over from this drain, or queued before the flag was cleared.
+                        if not incoming.IsEmpty then scheduleDrain()), DispatcherPriority.Background)) |> ignore
 
     let subscription = client.Events.Subscribe(fun value ->
-        if not disposed then incoming.Enqueue(value))
+        if not disposed then
+            incoming.Enqueue(value)
+            scheduleDrain())
 
     let chooseSource (value: RecoverySource) =
         source <- Some value
-        sourceInfo.Text <- sprintf "%s\n%s · %s\n%s%s" value.Name value.Path (bytes value.Size) value.Location
-            (if value.Mounted then "\nThis source is mounted and can change while scanning. A disk image gives more reliable results." else "")
+        sourceInfo.Text <- sprintf "%s\n%s · %s\n%s" value.Name value.Path (bytes value.Size) value.Location
+        mountedBanner.Text <- if value.Mounted then "Windows can change it while Plumbyr scans, and deleted files may be overwritten. A disk image gives more reliable results." else ""
         updateControls()
 
     let refreshSources () = task {
@@ -333,8 +351,11 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
                 match source with
                 | Some s when s.Kind <> "Disk image" ->
                     source <- drives |> Array.tryFind (fun d -> d.Path = s.Path && not d.Encrypted)
-                    match source with Some s -> chooseSource s | None -> sourceInfo.Text <- "Choose a source."
+                    match source with Some s -> chooseSource s | None -> sourceInfo.Text <- "Choose a source."; mountedBanner.Text <- ""
                 | _ -> ()
+                if drives.Length = 0 then
+                    emptySources.Text <- "No readable local drives found. Connect one and select Refresh, or open a disk image."
+                    sourceRows.Children.Add(emptySources)
                 setStatus (if drives.Length = 0 then "No readable local drives found. Open a disk image to begin." else sprintf "%d sources found. Choose a source to scan." drives.Length)
         with ex -> showError ex
         refreshing <- false
@@ -363,6 +384,7 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
             details.Text <- "Choose a file to see its details and picture preview."
             scannedSource <- selected.Name
             unreadable <- 0L
+            incompleteBanner.Text <- ""
             page <- 0
             progress.Value <- 0.0
             setStatus ("Scanning " + selected.Name + "…")
@@ -376,9 +398,10 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
                     while not incoming.IsEmpty do drain()
                     let cancelled = RecoveryJson.flag "cancelled" result
                     if not cancelled then progress.Value <- 100.0
-                    setStatus (sprintf "%s: %s · %s files found.%s" (if cancelled then "Scan stopped" else "Scan complete") scannedSource (files.Count.ToString("N0"))
-                                        (if unreadable > 0L then sprintf " %s could not be read; results are incomplete." (bytes unreadable) else ""))
-                    writeToLog resultStatus.Text
+                    if unreadable > 0L then
+                        incompleteBanner.Text <- sprintf "%s of the source could not be read, so some files may be missing or damaged." (bytes unreadable)
+                    setStatus (sprintf "%s: %s · %s files found." (if cancelled then "Scan stopped" else "Scan complete") scannedSource (files.Count.ToString("N0")))
+                    writeToLog ((resultStatus.Text + " " + incompleteBanner.Text).TrimEnd())
             with ex ->
                 if not disposed then
                     while not incoming.IsEmpty do drain()
@@ -390,8 +413,11 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
     }
 
     do
-        start.Classes.Add("Primary")
-        recover.Classes.Add("Primary")
+        for control in [ start; recover ] do
+            control.Theme <- PageKit.buttonTheme true
+            control.Classes.Add("Primary")
+        sourceRows.Children.Add(emptySources)
+        driveBanner.Text <- "Recovering onto the drive you scan can overwrite the files you want back. Overwritten or TRIM-erased data cannot be recovered."
         let heading title description =
             let panel = StackPanel(Spacing = 8.0, Margin = Thickness(0.0, 0.0, 0.0, 18.0))
             panel.Children.Add(TextBlock(Text = title, FontSize = 30.0, FontWeight = FontWeight.Bold))
@@ -410,14 +436,16 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
         Grid.SetRow(scroll, 2)
         sourceLayout.Children.Add(scroll)
         sourceInfo.Margin <- Thickness(0.0, 8.0)
-        Grid.SetRow(sourceInfo, 3)
-        sourceLayout.Children.Add(sourceInfo)
+        let chosen = StackPanel()
+        chosen.Children.AddRange [sourceInfo :> Control; mountedBanner.Control]
+        Grid.SetRow(chosen, 3)
+        sourceLayout.Children.Add(chosen)
         let scanToolbar = toolbar [ mode; start; stop ]
         Grid.SetRow(scanToolbar, 4)
         sourceLayout.Children.Add(scanToolbar)
         let sourceFooter = StackPanel(Spacing = 8.0)
         sourceFooter.Children.Add(sourceStatus)
-        sourceFooter.Children.Add(TextBlock(Text = "Save recovered files to a different physical drive. Overwritten or TRIM-erased data cannot be recovered.", Foreground = muted, TextWrapping = TextWrapping.Wrap, FontSize = 12.0))
+        sourceFooter.Children.Add(driveBanner.Control)
         Grid.SetRow(sourceFooter, 5)
         sourceLayout.Children.Add(sourceFooter)
         sourcesPage.Content <- sourceLayout
@@ -444,12 +472,13 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
         body.Children.Add(detailScroll)
         Grid.SetRow(body, 4)
         resultLayout.Children.Add(body)
-        let footer = toolbar [ previous; pageInfo; next; selectVisible; clearSelection; recover; cancelRecovery; stopResults ]
+        let footer = toolbar [ pages; selectVisible; clearSelection; recover; cancelRecovery; stopResults ]
         footer.Margin <- Thickness(0.0, 12.0, 0.0, 0.0)
         Grid.SetRow(footer, 5)
         resultLayout.Children.Add(footer)
         let statusPanel = StackPanel(Spacing = 6.0)
         statusPanel.Children.Add(resultStatus)
+        statusPanel.Children.Add(incompleteBanner.Control)
         statusPanel.Children.Add(TextBlock(Text = "Results stay available until the next scan or app close. Recover your selection before leaving the app.", FontSize = 12.0, Foreground = muted, TextWrapping = TextWrapping.Wrap))
         Grid.SetRow(statusPanel, 6)
         resultLayout.Children.Add(statusPanel)
@@ -475,8 +504,11 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
         search.TextChanged.Add(fun _ -> page <- 0; render())
         category.SelectionChanged.Add(fun _ -> page <- 0; render())
         sort.SelectionChanged.Add(fun _ -> page <- 0; render())
-        previous.Click.Add(fun _ -> page <- max 0 (page - 1); render())
-        next.Click.Add(fun _ -> page <- page + 1; render())
+        pages.PropertyChanged.Add(fun args ->
+            if args.Property = (Pagination.PageIndexProperty :> AvaloniaProperty) && not syncingPages then
+                page <- pages.PageIndex
+                render()
+                fileScroll.Offset <- Vector())
         selectVisible.Click.Add(fun _ ->
             for file in visible() do setSelected file true
             render())
@@ -503,6 +535,8 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
                                     (if RecoveryJson.flag "cancelled" result then "Recovery stopped" else "Recovery complete")
                                     (RecoveryJson.number "saved" result) (RecoveryJson.number "failed" result) path)
                                 writeToLog resultStatus.Text
+                                if RecoveryJson.number "saved" result > 0L && RecoveryJson.number "failed" result = 0L && not (RecoveryJson.flag "cancelled" result) then
+                                    PageKit.tip resultsPage "Recovery complete"
                     with ex -> showError ex
                     recovering <- false
                     if not disposed then
@@ -512,8 +546,6 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
                         close |> Option.iter (fun action -> action())
         }
         recover.Click.Add(fun _ -> exportSelection() |> ignore)
-        drainTimer <- Some(new System.Threading.Timer((fun _ ->
-            if not disposed && not incoming.IsEmpty then scheduleDrain()), null, 100, 100))
         render()
 
     member _.SourcesPage = sourcesPage
@@ -530,7 +562,6 @@ type RecoveryView(writeToLog: string -> unit, storage: IStorageProvider, showRes
         member _.Dispose() =
             if not disposed then
                 disposed <- true
-                drainTimer |> Option.iter (fun timer -> timer.Dispose())
                 subscription.Dispose()
                 clearPreview()
                 (client :> IDisposable).Dispose()

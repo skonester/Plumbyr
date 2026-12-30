@@ -49,17 +49,19 @@ let run () = task {
         let profileFile = writeFile "Local/Google/Chrome/User Data/Profile 2/Code Cache/code.bin" "12345"
         let sharedFile = writeFile "Local/Google/Chrome/User Data/ShaderCache/shader.bin" "12"
         let operaFile = writeFile "Roaming/Opera Software/Opera Stable/Code Cache/code.bin" "1234"
+        writeFile "Local/Opera Software/Opera GX Stable/Default/Cache/Cache_Data/cache.bin" "123456" |> ignore
         let! result = KuduBridge.analyzeWith settings CancellationToken.None
-        check (result.Targets.Length = 4) "Expected exactly 4 cache folders"
-        check (result.Targets |> List.sumBy _.Bytes = 14L) "Expected 14 logical bytes"
-        check (result.Targets |> List.sumBy _.Files = 4L) "Expected 4 files"
+        check (result.Targets.Length = 5) "Expected exactly 5 cache folders"
+        check (result.Targets |> List.sumBy _.Bytes = 20L) "Expected 20 logical bytes"
+        check (result.Targets |> List.sumBy _.Files = 5L) "Expected 5 files"
         check (result.Targets |> List.sumBy _.Skipped = 0L) "Unexpected skipped entries"
         check result.Warnings.IsEmpty "Unexpected warnings"
         check (result.Targets |> List.exists (fun t -> t.Label.Contains("Profile 2"))) "Missing second profile"
         check (result.Targets |> List.exists (fun t -> t.Browser = "Opera")) "Missing profile-less Opera"
+        check (result.Targets |> List.exists (fun t -> t.Browser = "Opera GX")) "Missing Opera GX's Local cache"
         for path, expected in [ cacheFile, "abc"; profileFile, "12345"; sharedFile, "12"; operaFile, "1234" ] do
             check (File.ReadAllText(path) = expected) "Analysis changed a fixture file"
-        printfn "PASS: packaged Kudu discovery and F# adapter measured 4 caches / 4 files / 14 bytes without modifying files."
+        printfn "PASS: packaged Kudu discovery and F# adapter measured 5 caches / 5 files / 20 bytes without modifying files."
 
         Environment.SetEnvironmentVariable("LOCALAPPDATA", Path.Combine(fixture, "AbsentLocal"))
         Environment.SetEnvironmentVariable("APPDATA", Path.Combine(fixture, "AbsentRoaming"))

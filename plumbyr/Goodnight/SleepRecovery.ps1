@@ -27,19 +27,24 @@ $state = Get-Content -LiteralPath $Journal -Raw | ConvertFrom-Json
 $remainingProcesses = @()
 $remainingDevices = @()
 foreach ($entry in $state.Processes) {
+    # One process that can't be inspected or resumed must not stop the rest from being restored.
+    $handle = [IntPtr]::Zero
     try {
-        $process = Get-Process -Id $entry.Id -ErrorAction Stop
-    } catch { continue }
-    if ($process.StartTime.ToUniversalTime().Ticks -ne $entry.Started) { continue }
-    $handle = [PlumbyrSleepRecovery]::OpenProcess(0x800, $false, $entry.Id)
-    try {
-        if ($handle -eq [IntPtr]::Zero -or [PlumbyrSleepRecovery]::NtResumeProcess($handle) -ne 0) { $remainingProcesses += $entry }
+        $process = Get-Process -Id $entry.Id -ErrorAction SilentlyContinue
+        if (-not $process -or $process.StartTime.ToUniversalTime().Ticks -ne $entry.Started) { continue }
+        $handle = [PlumbyrSleepRecovery]::OpenProcess(0x800, $false, $entry.Id)
+        if ($handle -eq [IntPtr]::Zero -or [PlumbyrSleepRecovery]::NtResumeProcess($handle) -ne 0) { throw 'Could not resume the process.' }
+    } catch {
+        # A process that exited meanwhile needs nothing; keep any other for the next attempt.
+        if (Get-Process -Id $entry.Id -ErrorAction SilentlyContinue) { $remainingProcesses += $entry }
     } finally { if ($handle -ne [IntPtr]::Zero) { [PlumbyrSleepRecovery]::CloseHandle($handle) | Out-Null } }
 }
 foreach ($device in $state.Devices) {
-    [uint32]$node = 0
-    if ([PlumbyrSleepRecovery]::CM_Locate_DevNodeW([ref]$node, $device, 0) -ne 0 -or
-        [PlumbyrSleepRecovery]::CM_Enable_DevNode($node, 0) -ne 0) { $remainingDevices += $device }
+    try {
+        [uint32]$node = 0
+        if ([PlumbyrSleepRecovery]::CM_Locate_DevNodeW([ref]$node, $device, 0) -ne 0 -or
+            [PlumbyrSleepRecovery]::CM_Enable_DevNode($node, 0) -ne 0) { $remainingDevices += $device }
+    } catch { $remainingDevices += $device }
 }
 if ($remainingProcesses.Count -eq 0 -and $remainingDevices.Count -eq 0) { Remove-Item -LiteralPath $Journal -Force }
 else { @{ Processes = $remainingProcesses; Devices = $remainingDevices } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Journal -Encoding UTF8 }

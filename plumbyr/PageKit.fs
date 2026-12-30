@@ -2,15 +2,22 @@ namespace WindowsCleaner
 
 open System
 open System.ComponentModel
+open System.Diagnostics
+open System.IO
 open System.Threading.Tasks
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Controls.Templates
+open Avalonia.Automation
 open Avalonia.Data
+open Avalonia.Data.Converters
+open Avalonia.Input
+open Avalonia.Input.Platform
 open Avalonia.Layout
 open Avalonia.Media
 open Avalonia.Styling
 open Avalonia.Threading
+open Avalonia.VisualTree
 open ByteSizeLib
 open Synthora.Controls
 open Synthora.Overlays
@@ -37,6 +44,18 @@ type PageStatus(initial: string) =
         with get () = progress.IsVisible
         and set (value: bool) = progress.IsVisible <- value
 
+/// A banner for something worth stopping for. It shows while it has text.
+type PageBanner(icon: IconType, title: string) =
+    let text = TextBlock(TextWrapping = TextWrapping.Wrap)
+    let banner = Banner(Header = title, Content = text, IconType = icon, ShowCloseButton = false,
+                        IsVisible = false, Margin = Thickness(0.0, 0.0, 0.0, 10.0))
+    member _.Control = banner :> Control
+    member _.Text
+        with get () = if isNull text.Text then "" else text.Text
+        and set (value: string) =
+            text.Text <- value
+            banner.IsVisible <- not (String.IsNullOrEmpty value)
+
 /// The questions a page asks before changing anything, and how it reports the outcome; tests answer them.
 type PageDialogs =
     { Confirm: string -> string -> Task<bool>
@@ -46,10 +65,18 @@ type PageDialogs =
 /// Theme resources are looked up when a page is built, never at module start, because
 /// Application.Current does not exist until Avalonia is running.
 module PageKit =
-    let brush (key: string) = Application.Current.FindResource(key) :?> IBrush
+    // Dark is named because pages look these up before they are inside Plumbyr's dark window.
+    let brush (key: string) = Application.Current.FindResource(ThemeVariant.Dark, key) :?> IBrush
+    let theme (key: string) = Application.Current.FindResource(ThemeVariant.Dark, key) :?> ControlTheme
 
-    /// Plumbyr's card background, matching the other pages.
-    let cardBackground () = SolidColorBrush.Parse("#121212") :> IBrush
+    // Plumbyr's own colors. The near-black pages and the green terminal are deliberate, so they
+    // don't come from Synthora's lighter grays.
+    let private color (value: string) = SolidColorBrush.Parse(value) :> IBrush
+    let windowBackground () = color "#080808"
+    let cardBackground () = color "#121212"
+    let consoleBackground () = color "#080808"
+    let consoleBorder () = color "#333"
+    let consoleText () = Brushes.LimeGreen :> IBrush
 
     let formatBytes (bytes: int64) = ByteSize.FromBytes(float (max 0L bytes)).ToString()
 
@@ -81,13 +108,44 @@ module PageKit =
     let onUi (action: unit -> unit) =
         if Dispatcher.UIThread.CheckAccess() then action() else Dispatcher.UIThread.Post(action)
 
+    /// Solid is for what a page is for, and for removing things; everything else is outlined.
+    let buttonTheme (isMain: bool) = theme (if isMain then "SolidButtonTheme" else "OutlineButtonTheme")
+
+    /// A toolbar button: solid with a color <paramref name="variant"/>, outlined without one.
     let actionButton (text: string) (variant: string) =
         let button =
             Button(Content = text, Height = 38.0, Padding = Thickness(16.0, 0.0),
                    FontWeight = FontWeight.SemiBold, Margin = Thickness(0.0, 0.0, 8.0, 8.0),
-                   Theme = (Application.Current.FindResource("SolidButtonTheme") :?> ControlTheme))
+                   Theme = buttonTheme (variant <> ""))
         if variant <> "" then button.Classes.Add(variant)
         button
+
+    let warningBanner (title: string) = PageBanner(IconType.Warning, title)
+    let infoBanner (title: string) = PageBanner(IconType.Information, title)
+
+    /// What an empty list shows: why it is empty and what to do next.
+    let emptyBox (text: string) =
+        EmptyBox(Text = text, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                 Margin = Thickness(10.0, 28.0), IsHitTestVisible = false)
+
+    /// A list with <paramref name="empty"/> laid over it; the page shows it while the list has no rows.
+    let withEmpty (list: Control) (empty: EmptyBox) =
+        let panel = Panel()
+        panel.Children.AddRange [list; empty :> Control]
+        panel
+
+    let private showTip (owner: Control) (show: unit -> unit) =
+        let window = TopLevel.GetTopLevel(owner)
+        // Synthora shows the tip in an async void, so it must never be asked to without a window.
+        if not (isNull window) then
+            MessageTip.PlacementTarget <- window
+            MessageTip.Placement <- PlacementMode.Center
+            show ()
+
+    /// A short pop-up over the window of <paramref name="owner"/> that a job finished. It is an
+    /// extra: the page also says so in its status line.
+    let tip (owner: Control) (text: string) = showTip owner (fun () -> MessageTip.ShowSuccess(text))
+    let tipError (owner: Control) (text: string) = showTip owner (fun () -> MessageTip.ShowError(text))
 
     let heading (title: string) (subtitle: string) =
         let panel = StackPanel(Spacing = 4.0, Margin = Thickness(0.0, 0.0, 0.0, 16.0))
@@ -123,6 +181,49 @@ module PageKit =
                  CanUserSortColumns = true, GridLinesVisibility = DataGridGridLinesVisibility.Horizontal,
                  BorderThickness = Thickness(0.0))
 
+    /// Shows a file or folder selected in File Explorer. Raises if it is gone.
+    let reveal (path: string) =
+        if not (Directory.Exists(path) || File.Exists(path)) then
+            raise (FileNotFoundException("That location is no longer available. Scan again to refresh the list."))
+        let start = ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                                     UseShellExecute = true, Arguments = "/select,\"" + path + "\"")
+        use started = Process.Start(start)
+        ()
+
+    /// A right-click menu with Copy path and Show in File Explorer. <paramref name="pathOf"/> names the
+    /// path that was clicked, or None for no menu. Problems go to <paramref name="report"/>.
+    let pathMenu (control: Control) (pathOf: ContextRequestedEventArgs -> string option) (report: string -> unit) =
+        control.ContextRequested.Add(fun args ->
+            match pathOf args with
+            | Some path when not (String.IsNullOrWhiteSpace path) ->
+                let copy = MenuItem(Header = "Copy path")
+                copy.Click.Add(fun _ ->
+                    task {
+                        try do! TopLevel.GetTopLevel(control).Clipboard.SetTextAsync(path)
+                        with ex -> report ("Couldn't copy the path: " + ex.Message)
+                    } |> ignore)
+                let show = MenuItem(Header = "Show in File Explorer")
+                show.Click.Add(fun _ -> try reveal path with ex -> report ("Couldn't open File Explorer: " + ex.Message))
+                // Made when asked for: a list can have hundreds of rows.
+                let menu = MenuFlyout()
+                menu.Items.Add(copy) |> ignore
+                menu.Items.Add(show) |> ignore
+                menu.ShowAt(control, true)
+                args.Handled <- true
+            | _ -> ())
+
+    /// The path menu for a table's rows: the one clicked, or the selected one from the keyboard.
+    let gridPathMenu (table: DataGrid) (pathOf: obj -> string option) (report: string -> unit) =
+        pathMenu table (fun args ->
+            let row =
+                match args.Source with
+                | :? Visual as visual -> visual.FindAncestorOfType<DataGridRow>(true) |> Option.ofObj |> Option.map _.DataContext
+                | _ -> None
+            let mutable point = Point()
+            row
+            |> Option.orElse (if args.TryGetPosition(table, &point) then None else Option.ofObj table.SelectedItem)
+            |> Option.bind pathOf) report
+
     /// A read-only text column; <paramref name="sortBy"/> names the property it sorts by, or "" for its text.
     let textColumn (header: string) (path: string) (width: float) (sortBy: string) =
         let column = DataGridTextColumn(Header = header, IsReadOnly = true, Binding = Binding(path), Width = DataGridLength(width))
@@ -148,6 +249,39 @@ module PageKit =
             box :> Control), true)
         DataGridTemplateColumn(Header = header, CellTemplate = template, SortMemberPath = path,
                                Width = DataGridLength(max 64.0 (float header.Length * 9.0 + 26.0))) :> DataGridColumn
+
+    /// A column of colored tags; <paramref name="colorOf"/> picks the color from the text. Empty text shows no tag.
+    let tagColumn (header: string) (path: string) (width: float) (colorOf: string -> TagType) =
+        let color = FuncValueConverter<string, TagType>(fun text -> if String.IsNullOrEmpty text then TagType.None else colorOf text)
+        let shown = FuncValueConverter<string, bool>(fun text -> not (String.IsNullOrEmpty text))
+        let template = FuncDataTemplate<obj>((fun _ _ ->
+            let tag = Tag(HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = Thickness(6.0, 0.0))
+            tag.Bind(Tag.ContentProperty, Binding(path)) |> ignore
+            tag.Bind(Tag.TagTypeProperty, Binding(path, Converter = color)) |> ignore
+            tag.Bind(Tag.IsVisibleProperty, Binding(path, Converter = shown)) |> ignore
+            tag :> Control), true)
+        DataGridTemplateColumn(Header = header, CellTemplate = template, SortMemberPath = path, Width = DataGridLength(width)) :> DataGridColumn
+
+    /// The color of an advice tag: green for what is safe, amber for anything to look at first.
+    let adviceColor (text: string) =
+        if text.StartsWith("Safe", StringComparison.Ordinal) then TagType.Success else TagType.Warning
+
+    /// A switch for something that changes as soon as it is flipped; checkboxes only select.
+    /// The label sits beside it.
+    let toggle (text: string) (value: bool) =
+        let control = ToggleSwitch(OnContent = text, OffContent = text, IsChecked = Nullable<bool>(value))
+        AutomationProperties.SetName(control, text)
+        control
+
+    /// A switch bound two-way to <paramref name="path"/> and enabled by <paramref name="enabledPath"/>.
+    let switchColumn (header: string) (path: string) (enabledPath: string) (namePath: string) =
+        let template = FuncDataTemplate<obj>((fun _ _ ->
+            let control = ToggleSwitch(OnContent = null, OffContent = null, HorizontalAlignment = HorizontalAlignment.Center)
+            control.Bind(ToggleSwitch.IsCheckedProperty, Binding(path, Mode = BindingMode.TwoWay)) |> ignore
+            control.Bind(ToggleSwitch.IsEnabledProperty, Binding(enabledPath)) |> ignore
+            control.Bind(AutomationProperties.NameProperty, Binding(namePath)) |> ignore
+            control :> Control), true)
+        DataGridTemplateColumn(Header = header, CellTemplate = template, SortMemberPath = path, Width = DataGridLength(80.0)) :> DataGridColumn
 
     /// The page layout: heading, toolbar rows, the status strip, then the list filling the rest.
     let layout (top: Control list) (status: PageStatus) (body: Control) =

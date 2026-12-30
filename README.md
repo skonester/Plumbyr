@@ -12,7 +12,7 @@ Reclaim disk space, find storage hogs, and troubleshoot your PC from one app. Pr
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
 [![Windows 10 and 11 x64](https://img.shields.io/badge/Windows-10%20%26%2011%20x64-0078D4)](#get-started)
 
-**[Download the latest release](https://github.com/skonester/Plumbyr/releases/latest)** · [Report a bug](https://github.com/skonester/Plumbyr/issues) · [Technical guide](architecture.md)
+**[Download the latest release](https://github.com/skonester/Plumbyr/releases/latest)** · [Report a bug](https://github.com/skonester/Plumbyr/issues) · [Technical guide](docs/architecture.md)
 
 ## Why use Plumbyr?
 
@@ -43,6 +43,6 @@ Cleanup permanently deletes selected files. Privacy-data cleanup can sign you ou
 
 Found a problem or have an idea? [Open an issue](https://github.com/skonester/Plumbyr/issues).
 
-For build instructions, feature details, tests, release packaging, and third-party credits, see the [architecture and contributor guide](architecture.md).
+For build instructions, feature details, tests, release packaging, and third-party credits, see the [architecture and contributor guide](docs/architecture.md).
 
 P.L.U.M.B.Y.R stands for **Plumbing Linked Universal Maintenance & Binary Yield Reclaimer**. Distributed under [GPLv3](LICENSE); original Plumbyr code is GPL-3.0-or-later.

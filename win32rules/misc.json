@@ -8,6 +8,7 @@
     "application.evtx",
     "setup.evtx",
     "microsoft-windows-windows defender%4operational.evtx",
+    "microsoft-windows-windows defender%4whc.evtx",
     "microsoft-windows-powershell%4operational.evtx",
     "microsoft-windows-sysmon%4operational.evtx",
     "microsoft-windows-taskscheduler%4operational.evtx",
@@ -18,6 +19,5 @@
     "microsoft-windows-groupPolicy%4operational.evtx",
     "microsoft-windows-codeintegrity%4operational.evtx",
     "microsoft-windows-appLocker%4exe and dll.evtx"
-  ],
-  "trashPath": null
+  ]
 }

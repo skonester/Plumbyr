@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Holds the bundled Node runtime and no code. The single-file EXE decompresses an assembly
+       whole when it loads, so inside Plumbyr.dll these 93 MB would slow down every launch.
+       AppFiles loads this assembly when the browser worker is first needed. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <NodeRuntimeDir>$(MSBuildProjectDirectory)\..\..\.build\node\win-x64</NodeRuntimeDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(NodeRuntimeDir)\node.exe" LogicalName="Plumbyr.Payload/Kudu/node.exe" />
+    <EmbeddedResource Include="$(NodeRuntimeDir)\LICENSE" LogicalName="Plumbyr.Payload/Kudu/NODE-LICENSE" />
+  </ItemGroup>
+
+  <Target Name="PrepareBundledNode" BeforeTargets="PrepareForBuild">
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\scripts\Prepare-Node.ps1&quot;" />
+  </Target>
+
+</Project>

@@ -3,8 +3,8 @@ name: Release
 # Builds the portable single-file Plumbyr.exe and the Inno Setup installer,
 # smoke-tests the portable build, and publishes both to a GitHub release.
 #
-# Release by pushing a tag:   git tag v1.0.6 && git push origin v1.0.6
-# or run it manually from the Actions tab (enter the version, e.g. 1.0.6).
+# Release by pushing a tag:   git tag v1.1.0 && git push origin v1.1.0
+# or run it manually from the Actions tab (enter the version, e.g. 1.1.0).
 
 on:
   push:
@@ -14,7 +14,7 @@ on:
       version:
         description: 'Release version (MAJOR.MINOR.PATCH)'
         required: true
-        default: '1.0.6'
+        default: '1.1.0'
 
 permissions:
   contents: write
@@ -98,6 +98,23 @@ jobs:
       - name: Verify cleanup rules and scanner in a temporary folder
         shell: powershell
         run: dotnet run --project tests/CleanupRulesSmoke/CleanupRulesSmoke.fsproj -c Release
+
+      - name: Verify space scanner
+        shell: powershell
+        run: dotnet fsi tests/SpaceScannerSmoke.fsx
+
+      - name: Verify space map page
+        shell: powershell
+        run: dotnet run --project tests/SpaceMapUiSmoke/SpaceMapUiSmoke.fsproj -c Release
+
+      - name: Verify sleep and health scripts without changing Windows
+        shell: powershell
+        run: ./tests/GoodnightScriptsSmoke.ps1
+
+      # Uses the assembly that the publish step built.
+      - name: Verify browser analysis bridge
+        shell: powershell
+        run: dotnet fsi tests/KuduBridgeSmoke.fsx
 
       # Runners are elevated, so the requireAdministrator manifest doesn't block this.
       - name: Smoke-test portable executable

@@ -23,7 +23,7 @@ type StartupBackend =
 
 module StartupBackend =
     let windows () =
-        let scanner = StartupScanner(StartupCatalog.Default, AppCatalog.Default)
+        let scanner = StartupScanner(StartupCatalog.Default, AppCatalog.Default, ResolveIcons = false)
         { Scan = fun ct -> scanner.Scan(ct) |> Seq.toList
           Measure = fun items ct -> StartupCost.SampleAsync(ResizeArray items, ct)
           Switch = fun item enable -> StartupSwitch.Apply(scanner.Places, item, enable, DateTime.UtcNow) |> Option.ofObj
@@ -121,8 +121,10 @@ type StartupView(writeToLog: string -> unit, ?backend: StartupBackend) as this =
     let sort = PageKit.choice [| "Most memory"; "Most CPU"; "Most at sign-in"; "Name" |]
     let scanButton = PageKit.actionButton "Scan" "Primary"
     let signInButton = PageKit.actionButton "Check sign-in" ""
-    let cancelButton = PageKit.actionButton "Cancel" "Error"
+    let cancelButton = PageKit.actionButton "Cancel" ""
     let table = PageKit.grid ()
+    let empty = PageKit.emptyBox ""
+    let mutable shownCount = 0
 
     let scanning () = scanCts.IsSome
 
@@ -130,7 +132,16 @@ type StartupView(writeToLog: string -> unit, ?backend: StartupBackend) as this =
         status.Text <- message
         writeToLog message
 
+    let updateEmpty () =
+        empty.IsVisible <- (shownCount = 0)
+        empty.Text <-
+            if scanning () then "Scanning…"
+            elif not scanned then "Select Scan to list what starts when you sign in."
+            elif rows.IsEmpty then "Nothing starts when you sign in."
+            else "Nothing matches. Clear the search or choose All."
+
     let refreshControls () =
+        updateEmpty ()
         scanButton.IsEnabled <- not (scanning ()) && not checkingSignIn
         signInButton.IsEnabled <- not (scanning ()) && not checkingSignIn && scanned
         cancelButton.IsEnabled <- scanning ()
@@ -172,6 +183,8 @@ type StartupView(writeToLog: string -> unit, ?backend: StartupBackend) as this =
             | 3 -> shown |> List.sortWith (fun a b -> byName.Compare(a.Name, b.Name))
             | _ -> shown |> List.sortWith (fun a b -> match compare b.MemoryBytes a.MemoryBytes with 0 -> byName.Compare(a.Name, b.Name) | c -> c)
         table.ItemsSource <- List.toArray ordered
+        shownCount <- ordered.Length
+        updateEmpty ()
         updateSummary ()
 
     let applySignIn () =
@@ -257,11 +270,11 @@ type StartupView(writeToLog: string -> unit, ?backend: StartupBackend) as this =
             } |> ignore
 
     do
-        table.Columns.Add(PageKit.checkColumn "On" "Enabled" "CanSwitch")
+        table.Columns.Add(PageKit.switchColumn "On" "Enabled" "CanSwitch" "Name")
         table.Columns.Add(PageKit.textColumn "Name" "Name" 210.0 "")
         table.Columns.Add(PageKit.textColumn "Publisher" "Publisher" 160.0 "")
         table.Columns.Add(PageKit.textColumn "Starts from" "Source" 150.0 "")
-        table.Columns.Add(PageKit.textColumn "Advice" "Advice" 120.0 "")
+        table.Columns.Add(PageKit.tagColumn "Advice" "Advice" 145.0 PageKit.adviceColor)
         table.Columns.Add(PageKit.textColumn "Memory" "Memory" 95.0 "MemoryBytes")
         table.Columns.Add(PageKit.textColumn "CPU" "Cpu" 70.0 "CpuFraction")
         table.Columns.Add(PageKit.textColumn "At last sign-in" "AtSignIn" 170.0 "SignInMilliseconds")
@@ -274,8 +287,9 @@ type StartupView(writeToLog: string -> unit, ?backend: StartupBackend) as this =
                 "Everything that starts when you sign in: Run keys, Startup folders, Store apps and sign-in tasks that Task Manager leaves out. Turning one off flips Windows' own switch, so nothing is deleted and you can turn it back on in Task Manager, Settings or Task Scheduler."
         let actions = PageKit.toolbar [scanButton; signInButton; cancelButton]
         let filters = PageKit.toolbar [search; filter; sort; summary]
-        this.Content <- PageKit.layout [heading; actions; filters] status table
+        this.Content <- PageKit.layout [heading; actions; filters] status (PageKit.withEmpty table empty)
 
+        PageKit.gridPathMenu table (function :? StartupRow as row -> Option.ofObj row.Item.ProgramPath | _ -> None) report
         scanButton.Click.Add(fun _ -> scan ())
         signInButton.Click.Add(fun _ -> checkSignIn ())
         cancelButton.Click.Add(fun _ -> scanCts |> Option.iter (fun cts -> cts.Cancel()))

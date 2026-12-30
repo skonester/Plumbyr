@@ -246,7 +246,7 @@ type WindowsLeftoversView(writeToLog: string -> unit, ?backend: DiskCleanupBacke
         table.Columns.Add(PageKit.checkColumn "Clean" "Selected" "CanSelect")
         table.Columns.Add(PageKit.textColumn "Name" "Name" 220.0 "")
         table.Columns.Add(PageKit.textColumn "Size" "Size" 130.0 "SizeBytes")
-        table.Columns.Add(PageKit.textColumn "Advice" "Advice" 110.0 "")
+        table.Columns.Add(PageKit.tagColumn "Advice" "Advice" 130.0 PageKit.adviceColor)
         table.Columns.Add(PageKit.textColumn "Status" "Status" 200.0 "")
         table.Columns.Add(PageKit.wrapColumn "About" "Explanation" 420.0)
 

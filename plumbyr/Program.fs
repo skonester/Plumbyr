@@ -3,6 +3,7 @@ namespace WindowsCleaner
 open Avalonia
 open Avalonia.Controls
 open Avalonia.Controls.ApplicationLifetimes
+open Avalonia.Data
 open Avalonia.Media
 open Avalonia.Media.Imaging
 open Avalonia.Layout
@@ -10,6 +11,7 @@ open Avalonia.Threading
 open System
 open System.IO
 open System.Threading
+open System.Threading.Tasks
 open System.Diagnostics
 open System.Collections.Generic
 open Avalonia.Platform.Storage
@@ -31,8 +33,16 @@ module AppLogging =
     let private logPath () =
         Path.Combine(AppFiles.dataDirectory(), "plumbyr_log.txt")
 
-    let configure (uiLog: (string -> unit) option) =
-        let config =
+    let mutable private uiLog : (string -> unit) option = None
+
+    /// Shows log messages in the activity log from now on. The logger itself is configured once,
+    /// before there is a window: a second one would leave the first one's log file open.
+    let attachUi (writer: string -> unit) = uiLog <- Some writer
+
+    let show (line: string) = uiLog |> Option.iter (fun write -> write line)
+
+    let configure () =
+        Log.Logger <-
             LoggerConfiguration()
                 .MinimumLevel.Debug()
                 .WriteTo.File(
@@ -41,14 +51,24 @@ module AppLogging =
                     retainedFileCountLimit = Nullable<int>(14),
                     outputTemplate = "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
                 .WriteTo.Debug(outputTemplate = "[{Level:u3}] {Message:lj}{NewLine}{Exception}")
+                // Debug carries per-file noise (thousands of lines per purge) - file log only.
+                .WriteTo.Sink(TerminalSink(show),
+                              restrictedToMinimumLevel = LogEventLevel.Information)
+                .CreateLogger()
 
-        let config =
-            match uiLog with
-            // Debug carries per-file noise (thousands of lines per purge) - file log only.
-            | Some writer -> config.WriteTo.Sink(TerminalSink(writer), restrictedToMinimumLevel = LogEventLevel.Information)
-            | None -> config
+/// Errors nobody caught. Each is written to the log file and shown in the activity log.
+module ErrorLogging =
+    /// Work started and not waited for reports its error only here, once the garbage collector
+    /// finds it. Plumbyr keeps running.
+    let watchTasks () =
+        TaskScheduler.UnobservedTaskException.Add(fun args ->
+            Log.Error(args.Exception.Flatten(), "A background task failed")
+            args.SetObserved())
 
-        Log.Logger <- config.CreateLogger()
+    /// An error in the window's own code still closes Plumbyr, as before; this records it first.
+    /// Call it once Avalonia has started: touching the dispatcher earlier would create a wrong one.
+    let watchWindow () =
+        Dispatcher.UIThread.UnhandledException.Add(fun args -> Log.Fatal(args.Exception, "Unhandled error in the window"))
 
 // Identifies which section of the app a TreeMenu nav entry switches to.
 type NavKey =
@@ -67,12 +87,87 @@ type NavKey =
     | NavOptimize
     | NavSleep
 
+/// One group on a cleaner page. Show updates its card after an analysis or a change to the selection.
+type CleanerRow(target: CleanTarget, pathCount: int, key: string, selectedGroups: HashSet<string>, selectionChanged: unit -> unit) =
+    inherit ObservableRow()
+    let mutable results: ScanTargetResult list option = None
+
+    member _.Key = key
+    member _.Name = target.Name
+    member _.Target = target
+    member this.Selected
+        with get () = selectedGroups.Contains key
+        and set (value: bool) =
+            if (if value then selectedGroups.Add key else selectedGroups.Remove key) then
+                selectionChanged ()
+    member _.Detail =
+        let status =
+            match results with
+            | None -> "Not analyzed"
+            | Some items when items |> List.exists (fun r -> r.Error.IsSome) -> "Found, but partly unreadable: the real size may be larger"
+            | Some items when items |> List.exists (fun r -> r.Exists) -> "Found"
+            | Some _ -> "Not found"
+        sprintf "%s | %s | %d rule paths" (CleanTargets.getCategoryName target.Category) status pathCount
+    member _.Size =
+        match results with
+        | Some items -> ByteSize.FromBytes(float (items |> List.sumBy (fun r -> r.EstimatedBytes))).ToString()
+        | None -> "Analyze"
+    member _.Files =
+        match results with
+        | Some items -> string (items |> List.sumBy (fun r -> r.FileCount))
+        | None -> "-"
+    member this.Show(latest: ScanTargetResult list option) =
+        results <- latest
+        this.Notify("Selected", "Detail", "Size", "Files")
+
+module CleanerCard =
+    let private bound (path: string) (block: TextBlock) =
+        block.Bind(TextBlock.TextProperty, Binding(path)) |> ignore
+        block
+
+    let build (row: CleanerRow) =
+        let target = row.Target
+        let textLow = PageKit.brush "ThemeForegroundLowBrush"
+        let titleRow = StackPanel(Orientation = Orientation.Horizontal, Spacing = 8.0)
+        titleRow.Children.Add(TextBlock(Text = target.Name, FontWeight = FontWeight.Bold, FontSize = 14.0, VerticalAlignment = VerticalAlignment.Center))
+        let tag text kind = titleRow.Children.Add(Tag(Content = text, TagType = kind, FontSize = 11.0, VerticalAlignment = VerticalAlignment.Center))
+        if target.CheckFirst then tag "Check first" TagType.Warning
+        target.CloseFirst |> Option.iter (fun close -> tag (sprintf "Skipped while %s is open" close.App) TagType.Information)
+
+        let names = StackPanel(Spacing = 3.0, Margin = Thickness(10.0, 0.0, 0.0, 0.0))
+        names.Children.Add(titleRow)
+        names.Children.Add(TextBlock(FontSize = 11.0, Foreground = textLow, TextWrapping = TextWrapping.Wrap) |> bound "Detail")
+        if not (String.IsNullOrEmpty target.Description) then
+            names.Children.Add(TextBlock(Text = target.Description, FontSize = 10.0, Foreground = textLow, TextWrapping = TextWrapping.Wrap, MaxHeight = 34.0))
+        let check = CheckBox(Content = names, VerticalAlignment = VerticalAlignment.Center)
+        check.Bind(CheckBox.IsCheckedProperty, Binding("Selected", Mode = BindingMode.TwoWay)) |> ignore
+
+        let size =
+            TextBlock(Foreground = PageKit.brush "PrimaryBrush", FontWeight = FontWeight.Bold, FontSize = 13.0,
+                      HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center) |> bound "Size"
+        let files =
+            TextBlock(Foreground = textLow, FontSize = 13.0,
+                      HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center) |> bound "Files"
+        let line = Grid(ColumnDefinitions = ColumnDefinitions("*,90,65"))
+        Grid.SetColumn(size, 1)
+        Grid.SetColumn(files, 2)
+        line.Children.AddRange [check :> Control; size; files]
+        Border(Background = PageKit.cardBackground (), CornerRadius = CornerRadius(8.0),
+               Margin = Thickness(0.0, 0.0, 0.0, 14.0), Padding = Thickness(14.0, 10.0), Child = line) :> Control
+
+    let template = lazy (Avalonia.Controls.Templates.FuncDataTemplate<CleanerRow>((fun row _ -> if isNull (box row) then null else build row), false))
+
 type MainWindow() as this =
     inherit Window()
 
     let scanEngine = ScanEngine()
-    let targetsList = StackPanel(Spacing = 8.0)
+    let targetsList = ItemsControl()
+    /// Every cleaner group opened so far, by its key, and the ones on screen.
+    let cleanerRows = Dictionary<string, CleanerRow>()
+    let mutable shownRows: CleanerRow list = []
     let selectedGroups = HashSet<string>()
+    /// Categories whose default selection is made. It is made once, so unticking everything stays unticked.
+    let preselected = HashSet<CleanCategory>()
     let mutable currentScanResults: ScanTargetResult list = []
     let totalFreedTxt = TextBlock(FontSize = 18.0, FontWeight = FontWeight.SemiBold)
     let totalFilesTxt = TextBlock(FontSize = 14.0)
@@ -118,6 +213,9 @@ type MainWindow() as this =
         | Some cat -> CleanTargets.getAllTargets() |> List.filter (fun t -> t.Category = cat)
         | None -> CleanTargets.getAllTargets()
 
+    let showSelected () =
+        selectionTxt.Text <- sprintf "SELECTED: %d / %d" (shownRows |> List.filter _.Selected |> List.length) shownRows.Length
+
     let selectedTargetsForCurrentCategory () =
         targetsForCurrentCategory()
         |> List.filter (fun t -> selectedGroups.Contains(groupKey t))
@@ -125,29 +223,28 @@ type MainWindow() as this =
     do
         this.Title <- "Plumbyr"
         this.RequestedThemeVariant <- Avalonia.Styling.ThemeVariant.Dark
-        let iconPath = AppFiles.get "Assets/icon.png"
         try
-            if File.Exists(iconPath) then
-                this.Icon <- WindowIcon(iconPath)
+            use icon = AppFiles.openRead "Assets/icon.png"
+            this.Icon <- WindowIcon(icon)
         with ex ->
-            Log.Warning(ex, "Unable to load window icon from {IconPath}", iconPath)
+            Log.Warning(ex, "Unable to load the window icon")
         this.Width <- 1200.0; this.Height <- 850.0
+        // Small enough for a laptop at 125% scaling.
+        this.MinWidth <- 1000.0; this.MinHeight <- 600.0
         this.WindowStartupLocation <- WindowStartupLocation.CenterScreen
 
         // Resolve Synthora theme resources once (the app always runs in Dark mode,
         // so a one-time static lookup is sufficient - no need for reactive DynamicResource
         // bindings on every element).
-        let brush (key: string) = Application.Current.FindResource(key) :?> IBrush
-        // Plumbyr's near-black backdrop is a deliberate brand choice (matches the terminal
-        // panels), kept explicit rather than sourced from Synthora's (lighter) gray palette.
-        let windowBg   = SolidColorBrush.Parse("#080808") :> IBrush
-        let cardBg     = SolidColorBrush.Parse("#121212") :> IBrush
+        let brush      = PageKit.brush
+        let windowBg   = PageKit.windowBackground ()
+        let cardBg     = PageKit.cardBackground ()
         let textLow    = brush "ThemeForegroundLowBrush"
         let primary    = brush "PrimaryBrush"
         let success    = brush "SuccessBrush"
         let warning    = brush "WarningBrush"
-        let solidButtonTheme = Application.Current.FindResource("SolidButtonTheme") :?> Avalonia.Styling.ControlTheme
-        let borderlessButtonTheme = Application.Current.FindResource("BorderlessButtonTheme") :?> Avalonia.Styling.ControlTheme
+        let solidButtonTheme = PageKit.buttonTheme true
+        let borderlessButtonTheme = PageKit.theme "BorderlessButtonTheme"
 
         this.Background <- windowBg
         this.ExtendClientAreaToDecorationsHint <- false
@@ -162,10 +259,12 @@ type MainWindow() as this =
         // Pane header: logo, title, subtitle
         let header = StackPanel(Margin = Thickness(20.0, 40.0, 20.0, 30.0))
         try
-            if File.Exists(iconPath) then
-                header.Children.Add(Image(Source = new Bitmap(iconPath), Width = 82.0, Height = 82.0, HorizontalAlignment = HorizontalAlignment.Center, Margin = Thickness(0.0, 0.0, 0.0, 12.0)))
+            use icon = AppFiles.openRead "Assets/icon.png"
+            let logo = new Bitmap(icon)
+            this.Closed.Add(fun _ -> logo.Dispose())
+            header.Children.Add(Image(Source = logo, Width = 82.0, Height = 82.0, HorizontalAlignment = HorizontalAlignment.Center, Margin = Thickness(0.0, 0.0, 0.0, 12.0)))
         with ex ->
-            Log.Warning(ex, "Unable to load header icon from {IconPath}", iconPath)
+            Log.Warning(ex, "Unable to load the header icon")
         header.Children.Add(TextBlock(Text = "PLUMBYR", FontSize = 24.0, FontWeight = FontWeight.Black, HorizontalAlignment = HorizontalAlignment.Center))
         let subtitle = TextBlock(Text = "Plumbing Linked Universal Maintenance & Binary Yield Reclaimer", FontSize = 10.0, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, MaxWidth = 210.0)
         subtitle.Foreground <- textLow
@@ -183,35 +282,74 @@ type MainWindow() as this =
             item.Tag <- box key
             item
 
+        // Fills a page in when its item is selected. `page` runs on every visit: it builds the
+        // page the first time, and rescans if the page still needs it.
+        let pages = Dictionary<NavKey, ContentControl * (unit -> Control)>()
+        let makePageItem text svgData key (page: unit -> Control) =
+            let host = ContentControl()
+            pages[key] <- (host, page)
+            makeNavItem text svgData host key
+        let fillPage key =
+            match pages.TryGetValue key with
+            | true, (host, page) ->
+                try
+                    let content = page()
+                    if not (Object.ReferenceEquals(host.Content, content)) then host.Content <- content
+                with ex ->
+                    Log.Error(ex, "Could not open page {Page}", key)
+                    host.Content <- TextBlock(Text = "This page couldn't be opened: " + ex.Message, TextWrapping = TextWrapping.Wrap, Margin = Thickness(30.0))
+            | _ -> ()
+
         // Dashboard View Setup
         let dashGrid = Grid(RowDefinitions = RowDefinitions("Auto,Auto,*"), Margin = Thickness(30.0))
         let welcomeHeader = StackPanel(Margin = Thickness(0.0, 0.0, 0.0, 30.0))
         welcomeHeader.Children.Add(TextBlock(Text = "System Overview", FontSize = 42.0, FontWeight = FontWeight.Black))
-        let welcomeSub = TextBlock(Text = "Real-time hardware status and optimization.", FontSize = 16.0)
+        let welcomeSub = TextBlock(Text = "Your hardware, how full it is, and what Plumbyr has cleaned.", FontSize = 16.0)
         welcomeSub.Foreground <- textLow
         welcomeHeader.Children.Add(welcomeSub)
         Grid.SetRow(welcomeHeader, 0)
 
         let statsRow = Grid(ColumnDefinitions = ColumnDefinitions("*,*,*"), Margin = Thickness(0.0, 0.0, 0.0, 30.0))
-        let createStatCard title value (color: IBrush) =
+        let createStatCard title (color: IBrush) =
             let card = Border(Background = cardBg, CornerRadius = CornerRadius(12.0), Margin = Thickness(5.0), Padding = Thickness(25.0))
             let stack = StackPanel(Spacing = 8.0)
-            let titleTxt = TextBlock(Text = title, FontSize = 12.0, FontWeight = FontWeight.Bold)
-            titleTxt.Foreground <- textLow
-            stack.Children.Add(titleTxt)
-            let valTxt = TextBlock(Text = value, FontSize = 28.0, FontWeight = FontWeight.Black, Foreground = color)
-            stack.Children.Add(valTxt)
+            let titleTxt = TextBlock(Text = title, FontSize = 12.0, FontWeight = FontWeight.Bold, Foreground = textLow)
+            let valTxt = TextBlock(FontSize = 28.0, FontWeight = FontWeight.Black, Foreground = color)
+            let noteTxt = TextBlock(FontSize = 12.0, Foreground = textLow, TextWrapping = TextWrapping.Wrap)
+            stack.Children.AddRange [titleTxt; valTxt; noteTxt]
             card.Child <- stack
-            (card, valTxt)
+            (card, valTxt, noteTxt)
 
-        let (reclaimCard, reclaimVal: TextBlock) = createStatCard "DISK RECLAIMED" "0.00 GB" primary
-        let (filesCard, filesVal: TextBlock) = createStatCard "TOTAL PURGED" "0" success
-        let (healthCard, healthVal: TextBlock) = createStatCard "SYSTEM STATUS" "READY" warning
+        let (reclaimCard, reclaimVal, reclaimNote) = createStatCard "SPACE RECLAIMED" primary
+        let (filesCard, filesVal, filesNote) = createStatCard "FILES REMOVED" success
+        let (lastCard, lastVal, lastNote) = createStatCard "LAST CLEANUP" warning
 
         Grid.SetColumn(reclaimCard, 0); statsRow.Children.Add(reclaimCard)
         Grid.SetColumn(filesCard, 1); statsRow.Children.Add(filesCard)
-        Grid.SetColumn(healthCard, 2); statsRow.Children.Add(healthCard)
+        Grid.SetColumn(lastCard, 2); statsRow.Children.Add(lastCard)
         Grid.SetRow(statsRow, 1)
+
+        /// All-time totals from the cleanup history. Call after each cleanup.
+        let showHistory () =
+            let history = CleaningHistory.GetInstance()
+            let total = history.GetStatsOverall()
+            reclaimVal.Text <- formatBytes total.TotalBytesFreed
+            reclaimNote.Text <- sprintf "Across %d cleanup%s" total.SessionCount (if total.SessionCount = 1 then "" else "s")
+            filesVal.Text <- total.TotalFilesDeleted.ToString("N0")
+            filesNote.Text <- sprintf "And %s folders" (total.TotalFoldersDeleted.ToString("N0"))
+            match history.GetRecentSessions 1 with
+            | [] ->
+                lastVal.Text <- "Never"
+                lastNote.Text <- "Open a cleanup page and select Analyze to start"
+            | last :: _ ->
+                lastVal.Text <-
+                    match (DateTime.Today - last.Timestamp.Date).Days with
+                    | days when days <= 0 -> "Today"
+                    | 1 -> "Yesterday"
+                    | days when days < 31 -> sprintf "%d days ago" days
+                    | _ -> last.Timestamp.ToString("d")
+                lastNote.Text <- sprintf "%s freed on %s" (formatBytes last.BytesFreed) (last.Timestamp.ToString("g"))
+        showHistory()
 
         let infoGrid = Grid(ColumnDefinitions = ColumnDefinitions("*,*"))
         let leftInfo = Border(Background = cardBg, CornerRadius = CornerRadius(12.0), Margin = Thickness(0.0, 0.0, 10.0, 0.0), Padding = Thickness(30.0))
@@ -224,12 +362,12 @@ type MainWindow() as this =
             let grid = Grid(ColumnDefinitions = ColumnDefinitions("140,*"))
             let lbl = TextBlock(Text = label, FontSize = 14.0)
             lbl.Foreground <- textLow
-            let valTxt = TextBlock(Text = value, FontWeight = FontWeight.SemiBold, FontSize = 14.0)
+            let valTxt = TextBlock(Text = value, FontWeight = FontWeight.SemiBold, FontSize = 14.0, TextWrapping = TextWrapping.Wrap)
             Grid.SetColumn(lbl, 0); grid.Children.Add(lbl)
             Grid.SetColumn(valTxt, 1); grid.Children.Add(valTxt)
             (grid, valTxt)
 
-        let (osGrid, osVal) = createInfoLine "OS Version" "Windows 11"
+        let (osGrid, osVal) = createInfoLine "OS Version" "Loading..."
         let (cpuGrid, cpuVal) = createInfoLine "CPU" "Loading..."
         let (ramGrid, ramVal) = createInfoLine "Memory" "Loading..."
         let (gpuGrid, gpuVal) = createInfoLine "GPU" "Loading..."
@@ -237,46 +375,90 @@ type MainWindow() as this =
         let dumpBtn = Button(Content = "GENERATE FULL DXDIAG DUMP", HorizontalAlignment = HorizontalAlignment.Stretch, Height = 60.0, Margin = Thickness(0.0, 30.0, 0.0, 0.0))
 
         hardwareStack.Children.AddRange [osGrid; cpuGrid; ramGrid; gpuGrid; dumpBtn]
-        leftInfo.Child <- hardwareStack
+        leftInfo.Child <- ScrollViewer(Content = hardwareStack)
         Grid.SetColumn(leftInfo, 0)
 
         let rightInfo = Border(Background = cardBg, CornerRadius = CornerRadius(12.0), Margin = Thickness(10.0, 0.0, 0.0, 0.0), Padding = Thickness(30.0))
-        let healthStack = StackPanel(Spacing = 20.0, VerticalAlignment = VerticalAlignment.Center)
-        let graphTitle = TextBlock(Text = "OPTIMIZATION GRAPH", FontSize = 14.0, FontWeight = FontWeight.Bold, HorizontalAlignment = HorizontalAlignment.Center)
-        graphTitle.Foreground <- textLow
-        healthStack.Children.Add(graphTitle)
-        let healthCircle = ProgressBar(Width = 220.0, Height = 12.0, Minimum = 0.0, Maximum = 100.0, Value = 0.0)
-        let healthValueTxt: TextBlock = TextBlock(Text = "0%", FontSize = 32.0, FontWeight = FontWeight.Black, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center)
-        let circleContainer = StackPanel(Spacing = 12.0, HorizontalAlignment = HorizontalAlignment.Center)
-        circleContainer.Children.AddRange [healthValueTxt; healthCircle]
-        healthStack.Children.Add(circleContainer)
-        healthStack.Children.Add(TextBlock(Text = "System Health Score", FontSize = 16.0, HorizontalAlignment = HorizontalAlignment.Center))
-        rightInfo.Child <- healthStack
+        let usageStack = StackPanel(Spacing = 15.0)
+        usageStack.Children.Add(TextBlock(Text = "MEMORY AND DRIVES", FontSize = 14.0, FontWeight = FontWeight.Bold, Foreground = textLow, Margin = Thickness(0.0, 0.0, 0.0, 5.0)))
+        let createUsageRow name =
+            let labels = Grid(ColumnDefinitions = ColumnDefinitions("*,Auto"))
+            let detail = TextBlock(FontSize = 13.0, Foreground = textLow, Text = "Loading...")
+            Grid.SetColumn(detail, 1)
+            labels.Children.AddRange [TextBlock(Text = name, FontSize = 14.0, FontWeight = FontWeight.SemiBold); detail]
+            let bar = ProgressBar(Height = 8.0, MinWidth = 0.0, Minimum = 0.0, Maximum = 100.0, HorizontalAlignment = HorizontalAlignment.Stretch)
+            let show (used: uint64) (total: uint64) =
+                let percent = if total = 0uL then 0.0 else float used * 100.0 / float total
+                bar.Value <- percent
+                // Nearly full is worth noticing.
+                bar.Foreground <- if percent >= 90.0 then warning else primary
+                detail.Text <- sprintf "%s free of %s" (SystemInfo.formatBytes (total - used)) (SystemInfo.formatBytes total)
+            let row = StackPanel(Spacing = 6.0)
+            row.Children.AddRange [labels; bar]
+            (row, show)
+        let (memoryRow, showMemory) = createUsageRow "Memory"
+        let driveRows = StackPanel(Spacing = 15.0)
+        usageStack.Children.AddRange [memoryRow; driveRows]
+
+        let quickActions = WrapPanel(Orientation = Orientation.Horizontal, Margin = Thickness(0.0, 10.0, 0.0, 0.0))
+        let quickAction (text: string) =
+            let button = Button(Content = text, Margin = Thickness(0.0, 0.0, 10.0, 10.0), Padding = Thickness(14.0, 8.0))
+            quickActions.Children.Add(button)
+            button
+        let cleanupAction = quickAction "Open System Cleanup"
+        let spaceMapAction = quickAction "Open Space map"
+        let driversAction = quickAction "Open Drivers"
+        let startupAction = quickAction "Open Startup"
+        usageStack.Children.Add(quickActions)
+        rightInfo.Child <- ScrollViewer(Content = usageStack)
+
+        // Memory every 5 seconds and drives once a minute, only while the Dashboard is on screen.
+        let usageTimer = DispatcherTimer(Interval = TimeSpan.FromSeconds(5.0))
+        let mutable usageTicks = 0
+        let mutable readingUsage = false
+        let refreshUsage includeDrives =
+            if not readingUsage then
+                readingUsage <- true
+                // Off the UI thread: a sleeping drive can take seconds to answer.
+                Task.Run(fun () ->
+                    let memory = SystemInfo.getMemoryUse()
+                    let drives = if includeDrives then Some (SystemInfo.getDriveUse()) else None
+                    Dispatcher.UIThread.Post(fun () ->
+                        readingUsage <- false
+                        memory |> Option.iter (fun (used, total) -> showMemory used total)
+                        drives |> Option.iter (fun drives ->
+                            driveRows.Children.Clear()
+                            for (name, used, total) in drives do
+                                let (row, show) = createUsageRow ("Drive " + name)
+                                show used total
+                                driveRows.Children.Add(row)))) |> ignore
+        usageTimer.Tick.Add(fun _ ->
+            if this.WindowState <> WindowState.Minimized then
+                usageTicks <- usageTicks + 1
+                refreshUsage (usageTicks % 12 = 0))
+        this.Closed.Add(fun _ -> usageTimer.Stop())
+        let setDashboardVisible visible =
+            if visible then
+                usageTicks <- 0
+                refreshUsage true
+                usageTimer.Start()
+            else usageTimer.Stop()
         Grid.SetColumn(rightInfo, 1)
 
+        infoGrid.Children.AddRange [leftInfo; rightInfo]
         Grid.SetRow(infoGrid, 2)
         dashGrid.Children.AddRange [welcomeHeader; statsRow; infoGrid]
         dashboardView.Content <- dashGrid
 
-        // Terminal View
-        let logGrid = Grid(RowDefinitions = RowDefinitions("Auto,Auto,*,Auto"), Margin = Thickness(30.0))
-        let logHeader = Border(Background = cardBg, CornerRadius = CornerRadius(8.0), Padding = Thickness(20.0), Margin = Thickness(0.0, 0.0, 0.0, 12.0))
-        let logHeaderStack = StackPanel(Spacing = 6.0)
-        let titleRow = StackPanel(Orientation = Orientation.Horizontal, Spacing = 12.0)
-        titleRow.Children.Add(TextBlock(Text = "Command Center & Maintenance Console", FontWeight = FontWeight.Bold, FontSize = 18.0))
-        let adminBadge = Tag(Content = "ELEVATED ADMIN", TagType = TagType.Success, IsSolid = true, VerticalAlignment = VerticalAlignment.Center)
-        titleRow.Children.Add(adminBadge)
-        logHeaderStack.Children.Add(titleRow)
-        let consoleDesc = TextBlock(Text = "Execute elevated Windows repairs, native PowerShell cmdlets, network resets, and PC maintenance routines.", FontSize = 13.0, TextWrapping = TextWrapping.Wrap)
-        consoleDesc.Foreground <- textLow
-        logHeaderStack.Children.Add(consoleDesc)
-        logHeader.Child <- logHeaderStack
-        Grid.SetRow(logHeader, 0)
+        // Command Center
+        let logGrid = Grid(RowDefinitions = RowDefinitions("Auto,Auto,*"), Margin = Thickness(30.0))
+        let titleRow = StackPanel(Orientation = Orientation.Horizontal, Spacing = 12.0, Margin = Thickness(0.0, 0.0, 0.0, 12.0))
+        titleRow.Children.Add(TextBlock(Text = "Command Center", FontSize = 32.0, FontWeight = FontWeight.Black))
+        titleRow.Children.Add(Tag(Content = "ADMINISTRATOR", TagType = TagType.Success, IsSolid = true, VerticalAlignment = VerticalAlignment.Center))
 
-        let terminalActions = StackPanel(Orientation = Orientation.Horizontal, Spacing = 10.0, Margin = Thickness(0.0, 0.0, 0.0, 12.0))
-        let createTerminalAction text =
-            Button(Content = text, Height = 38.0, MinWidth = 118.0, Padding = Thickness(14.0, 0.0))
-        let helpQuickBtn = createTerminalAction "📖 Help Guide"
+        let terminalActions = WrapPanel(Orientation = Orientation.Horizontal)
+        let createTerminalAction text = PageKit.actionButton text ""
+        let helpQuickBtn = createTerminalAction "📖 Shortcuts"
         let flushDnsQuickBtn = createTerminalAction "⚡ Flush DNS"
         let dismHealthQuickBtn = createTerminalAction "🛡️ DISM Health"
         let topProcQuickBtn = createTerminalAction "🔍 Top Processes"
@@ -285,38 +467,46 @@ type MainWindow() as this =
         terminalActions.Children.AddRange [helpQuickBtn; flushDnsQuickBtn; dismHealthQuickBtn; topProcQuickBtn; batteryQuickBtn; clearLogBtn]
         Grid.SetRow(terminalActions, 1)
 
-        let logEditor = TextEditor(Background = SolidColorBrush.Parse("#080808"), Foreground = Brushes.LimeGreen, FontSize = 13.0, FontFamily = FontFamily("Consolas"), IsReadOnly = true, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto, VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Visible, WordWrap = true)
+        let shortcutList = Grid(ColumnDefinitions = ColumnDefinitions("Auto,Auto"), Margin = Thickness(8.0))
+        for name, description in
+            [ for item in PromptShortcuts.all do yield item.Name, item.Description
+              yield "ps <command>", "Run a PowerShell command"
+              yield "help", "List the Windows commands" ] do
+            let row = shortcutList.RowDefinitions.Count
+            shortcutList.RowDefinitions.Add(RowDefinition(GridLength.Auto))
+            let nameText = TextBlock(Text = name, FontFamily = FontFamily("Consolas"), Foreground = PageKit.consoleText (), Margin = Thickness(0.0, 3.0, 24.0, 3.0))
+            let descriptionText = TextBlock(Text = description, Margin = Thickness(0.0, 3.0))
+            Grid.SetRow(nameText, row)
+            Grid.SetRow(descriptionText, row)
+            Grid.SetColumn(descriptionText, 1)
+            shortcutList.Children.AddRange [nameText; descriptionText]
+        helpQuickBtn.Flyout <- Flyout(Content = shortcutList, Placement = PlacementMode.BottomEdgeAlignedLeft)
+
+        let commandPrompt = new CommandPrompt()
+        this.Closed.Add(fun _ -> (commandPrompt :> IDisposable).Dispose())
+
+        // What Plumbyr itself reports, apart from the prompt.
+        let logEditor = TextEditor(Background = PageKit.consoleBackground (), Foreground = PageKit.consoleText (), FontSize = 13.0, FontFamily = FontFamily("Consolas"), IsReadOnly = true, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto, VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Visible, WordWrap = true)
         logEditor.Options.EnableRectangularSelection <- true
         logEditor.Options.EnableTextDragDrop <- true
+        // Otherwise following the newest line scrolls past it and hides the lines before it.
+        logEditor.Options.AllowScrollBelowDocument <- false
 
-        Grid.SetRow(logEditor, 2)
+        let consoleFrame content =
+            Border(Child = content, Background = PageKit.consoleBackground (), BorderBrush = PageKit.consoleBorder (),
+                   BorderThickness = Thickness(1.0), CornerRadius = CornerRadius(6.0), Padding = Thickness(8.0), Margin = Thickness(0.0, 8.0, 0.0, 0.0))
+        let promptTab = TabItem(Header = "Command Prompt", Content = consoleFrame commandPrompt.Control)
+        let logTab = TabItem(Header = "Activity log", Content = consoleFrame logEditor)
+        let commandTabs = TabControl(Theme = PageKit.theme "SegmentedTabControlTheme")
+        commandTabs.Items.Add(promptTab) |> ignore
+        commandTabs.Items.Add(logTab) |> ignore
+        Grid.SetRow(commandTabs, 2)
+        // Ready to type into. Later, because the click that opens the tab takes the focus first.
+        let focusPrompt () =
+            Dispatcher.UIThread.Post((fun () -> if commandPrompt.Control.IsEffectivelyVisible then commandPrompt.Focus()), DispatcherPriority.Background)
+        commandTabs.SelectionChanged.Add(fun _ -> focusPrompt ())
 
-        let inputRow = Grid(ColumnDefinitions = ColumnDefinitions("Auto,*,110"), Margin = Thickness(0.0, 15.0, 0.0, 0.0))
-        let promptBadge = Border(
-            Background = SolidColorBrush.Parse("#1a1a1a"),
-            BorderBrush = SolidColorBrush.Parse("#333"),
-            BorderThickness = Thickness(1.0, 1.0, 0.0, 1.0),
-            CornerRadius = CornerRadius(8.0, 0.0, 0.0, 8.0),
-            Padding = Thickness(12.0, 0.0),
-            Height = 45.0)
-        let promptTxt = TextBlock(
-            Text = "ADMIN >",
-            FontFamily = FontFamily("Consolas"),
-            FontWeight = FontWeight.Bold,
-            Foreground = Brushes.LimeGreen,
-            VerticalAlignment = VerticalAlignment.Center)
-        promptBadge.Child <- promptTxt
-        Grid.SetColumn(promptBadge, 0)
-
-        let inputField = TextBox(PlaceholderText = "Type a command (e.g. 'help', 'flushdns', 'ps Get-Process', 'sfc')...", Height = 45.0, VerticalContentAlignment = VerticalAlignment.Center, Background = SolidColorBrush.Parse("#121212"), Foreground = Brushes.White, BorderThickness = Thickness(0.0, 1.0, 1.0, 1.0), CornerRadius = CornerRadius(0.0, 8.0, 8.0, 0.0), BorderBrush = SolidColorBrush.Parse("#333"))
-        Grid.SetColumn(inputField, 1)
-        let runCommandBtn = Button(Content = "Run", Height = 45.0, Margin = Thickness(10.0, 0.0, 0.0, 0.0), FontWeight = FontWeight.Bold, Theme = solidButtonTheme)
-        runCommandBtn.Classes.Add("Primary")
-        Grid.SetColumn(runCommandBtn, 2)
-        inputRow.Children.AddRange [promptBadge; inputField; runCommandBtn]
-        Grid.SetRow(inputRow, 3)
-
-        logGrid.Children.AddRange [logHeader; terminalActions; logEditor; inputRow]
+        logGrid.Children.AddRange [titleRow; terminalActions; commandTabs]
         terminalView.Content <- logGrid
 
         // Cleaner View
@@ -325,7 +515,7 @@ type MainWindow() as this =
         categoryTitle.Margin <- Thickness(0.0, 0.0, 0.0, 4.0); categoryTitle.FontSize <- 32.0
         let titleStack = StackPanel(Spacing = 4.0)
         titleStack.Children.Add(categoryTitle)
-        let cleanerSub = TextBlock(Text = "Analyze measures every group here; Clean selected removes only the checked ones.", FontSize = 14.0)
+        let cleanerSub = TextBlock(Text = "Analyze measures every group here; Clean selected removes only the checked ones.", FontSize = 14.0, TextWrapping = TextWrapping.Wrap)
         cleanerSub.Foreground <- textLow
         titleStack.Children.Add(cleanerSub)
         Grid.SetColumn(titleStack, 0)
@@ -339,9 +529,9 @@ type MainWindow() as this =
         headerGrid.Children.AddRange [titleStack; headerStats]
         Grid.SetRow(headerGrid, 0)
 
-        let cleanGrid = Grid(ColumnDefinitions = ColumnDefinitions("*,320"))
+        let cleanGrid = Grid(ColumnDefinitions = ColumnDefinitions("*,250"))
         let listContainer = Grid(RowDefinitions = RowDefinitions("Auto,*"))
-        let listHeader = Grid(ColumnDefinitions = ColumnDefinitions("*,110,110"), Margin = Thickness(0.0, 0.0, 8.0, 8.0))
+        let listHeader = Grid(ColumnDefinitions = ColumnDefinitions("*,90,65"), Margin = Thickness(0.0, 0.0, 8.0, 8.0))
         let cleanerColTxt = TextBlock(Text = "Cleaner", FontWeight = FontWeight.Bold, FontSize = 12.0)
         cleanerColTxt.Foreground <- textLow
         listHeader.Children.Add(cleanerColTxt)
@@ -352,6 +542,7 @@ type MainWindow() as this =
         filesHeader.Foreground <- textLow
         Grid.SetColumn(filesHeader, 2); listHeader.Children.Add(filesHeader)
         Grid.SetRow(listHeader, 0)
+        targetsList.ItemTemplate <- CleanerCard.template.Value
         let scroll = ScrollViewer(Content = targetsList)
         Grid.SetRow(scroll, 1)
         listContainer.Children.AddRange [listHeader; scroll]
@@ -359,7 +550,7 @@ type MainWindow() as this =
 
         let actionPanel = StackPanel(Spacing = 14.0, Margin = Thickness(24.0, 0.0, 0.0, 0.0))
         let createPillBtn text (variant: string) =
-            let btn = Button(Content = text, Height = 52.0, HorizontalAlignment = HorizontalAlignment.Stretch, FontWeight = FontWeight.Bold, FontSize = 15.0, Theme = solidButtonTheme)
+            let btn = Button(Content = text, Height = 52.0, HorizontalAlignment = HorizontalAlignment.Stretch, FontWeight = FontWeight.Bold, FontSize = 15.0, Theme = PageKit.buttonTheme (variant <> ""))
             if variant <> "" then btn.Classes.Add(variant)
             btn
         let scanBtn = createPillBtn "Analyze" "Primary"
@@ -374,8 +565,10 @@ type MainWindow() as this =
         summaryStack.Children.Add(actionStatusTxt)
         summaryPanel.Child <- summaryStack
         actionPanel.Children.AddRange [scanBtn; executeBtn; selectAllBtn; selectNoneBtn; summaryPanel]
-        Grid.SetColumn(actionPanel, 1)
-        cleanGrid.Children.AddRange [listContainer; actionPanel]
+        // Scrolls in a short window, so no button is cut off.
+        let actionScroll = ScrollViewer(Content = actionPanel)
+        Grid.SetColumn(actionScroll, 1)
+        cleanGrid.Children.AddRange [listContainer :> Control; actionScroll]
         Grid.SetRow(cleanGrid, 1)
 
         let bottomStats = Border(Background = cardBg, CornerRadius = CornerRadius(8.0), Height = 58.0, Margin = Thickness(0.0, 22.0, 0.0, 0.0))
@@ -389,22 +582,21 @@ type MainWindow() as this =
         cleanerView.Content <- cleanerMain
 
         // UI Logic
-        let writeToLog (msg: string) =
-            Dispatcher.UIThread.Post(fun () ->
-                try
-                    logEditor.AppendText(sprintf "[%s] %s\n" (DateTime.Now.ToString("HH:mm:ss")) msg)
-                    logEditor.ScrollToEnd()
-                with _ -> ()
-            )
+        let logFeed =
+            LogFeed(fun batch ->
+                logEditor.AppendText batch
+                // Keep the newest lines. Trimming well below the limit avoids doing it every time.
+                let document = logEditor.Document
+                if document.TextLength > 200000 then
+                    document.Remove(0, document.GetLineByOffset(document.TextLength - 150000).Offset)
+                logEditor.ScrollToEnd())
+        let writeToLog (msg: string) = logFeed.Add msg
 
         // ScanEngine logs everything it reports via OnFileProcessed through Serilog too, so the
         // terminal is fed by the TerminalSink alone; subscribing writeToLog here would double it.
-        AppLogging.configure (Some writeToLog)
+        AppLogging.attachUi writeToLog
 
         Log.Information("Plumbyr Started")
-        writeToLog "--- COMMAND CENTER INITIALIZED (ELEVATED ADMIN) ---"
-        writeToLog "Plumbyr Power-User Terminal ready. CMD & PowerShell enabled."
-        writeToLog "Type 'help' for available commands or use the quick actions above."
 
         // Real-time Stats during Purge. Fires once per file, so refreshes are capped at ~10/s;
         // posting every one floods the dispatcher and freezes the window on large purges.
@@ -415,8 +607,6 @@ type MainWindow() as this =
                 Dispatcher.UIThread.Post(fun () ->
                     let s = scanEngine.GetStats()
                     let freedSize = ByteSize.FromBytes(float s.BytesFreed)
-                    reclaimVal.Text <- sprintf "%s" (freedSize.ToString())
-                    filesVal.Text <- string s.FilesDeleted
                     totalFreedTxt.Text <- sprintf "RECLAIMED: %s" (freedSize.ToString())
                     totalFilesTxt.Text <- sprintf "FILES PURGED: %d" s.FilesDeleted
                 )
@@ -426,66 +616,68 @@ type MainWindow() as this =
         // view pre-filtered to browser-cache targets; the nav items it depends on don't exist
         // yet, so it's wired up via this mutable indirection once they're built below.
         let mutable openCleanupFromBrowsers : unit -> unit = fun () -> ()
-        let browserAnalysis = new BrowserAnalysisView(writeToLog, fun () -> openCleanupFromBrowsers())
-        this.Closed.Add(fun _ -> (browserAnalysis :> IDisposable).Dispose())
-        let spaceMapView = new SpaceMapView(writeToLog, this.StorageProvider)
-        this.Closed.Add(fun _ -> (spaceMapView :> IDisposable).Dispose())
         let mutable openRecoveredFiles: unit -> unit = fun () -> ()
-        let recoveryView = new RecoveryView(writeToLog, this.StorageProvider, fun () -> openRecoveredFiles())
-        this.Closing.Add(fun args -> if not (recoveryView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
-        this.Closed.Add(fun _ -> (recoveryView :> IDisposable).Dispose())
 
-        let driversView = new DriversView(writeToLog, this.StorageProvider)
-        this.Closing.Add(fun args -> if not (driversView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
-        this.Closed.Add(fun _ -> (driversView :> IDisposable).Dispose())
-        let optimizeView = new OptimizeView(writeToLog)
+        // Pages are built when first opened. One that was never opened has no work to wait for
+        // when the window closes, and nothing to dispose.
+        let lazyPage (create: unit -> 'View when 'View :> IDisposable) (tryClose: 'View -> bool) =
+            let page = Lazy<'View>(create, LazyThreadSafetyMode.None)
+            this.Closing.Add(fun args -> if page.IsValueCreated && not (tryClose page.Value) then args.Cancel <- true)
+            this.Closed.Add(fun _ -> if page.IsValueCreated then page.Value.Dispose())
+            page
+        let closeWindow () = this.Close()
+        let browserAnalysis = lazyPage (fun () -> new BrowserAnalysisView(writeToLog, fun () -> openCleanupFromBrowsers())) (fun _ -> true)
+        let spaceMapPage = lazyPage (fun () -> new SpaceMapView(writeToLog, this.StorageProvider)) (fun _ -> true)
+        // One view behind both Sources and Recovered files.
+        let recoveryPages = lazyPage (fun () -> new RecoveryView(writeToLog, this.StorageProvider, fun () -> openRecoveredFiles())) (fun view -> view.TryClose closeWindow)
+        let driversPage = lazyPage (fun () -> new DriversView(writeToLog, this.StorageProvider)) (fun view -> view.TryClose closeWindow)
+        let optimizePage = lazyPage (fun () -> new OptimizeView(writeToLog)) (fun view -> view.TryClose closeWindow)
         // Pages built on Tidy's retained engine (plumbyr/Tidy). Each waits for a running
         // uninstall, compaction or Windows cleanup step before the window closes.
-        let windowsLeftoversView = new WindowsLeftoversView(writeToLog)
-        this.Closing.Add(fun args -> if not (windowsLeftoversView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
-        this.Closed.Add(fun _ -> (windowsLeftoversView :> IDisposable).Dispose())
-        let virtualDisksView = new VirtualDisksView(writeToLog)
-        this.Closing.Add(fun args -> if not (virtualDisksView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
-        this.Closed.Add(fun _ -> (virtualDisksView :> IDisposable).Dispose())
-        let installedAppsView = new InstalledAppsView(writeToLog)
-        this.Closing.Add(fun args -> if not (installedAppsView.TryClose(fun () -> this.Close())) then args.Cancel <- true)
-        this.Closed.Add(fun _ -> (installedAppsView :> IDisposable).Dispose())
-        let startupView = new StartupView(writeToLog)
-        this.Closed.Add(fun _ -> (startupView :> IDisposable).Dispose())
+        let windowsLeftoversPage = lazyPage (fun () -> new WindowsLeftoversView(writeToLog)) (fun view -> view.TryClose closeWindow)
+        let virtualDisksPage = lazyPage (fun () -> new VirtualDisksView(writeToLog)) (fun view -> view.TryClose closeWindow)
+        let installedAppsPage = lazyPage (fun () -> new InstalledAppsView(writeToLog)) (fun view -> view.TryClose closeWindow)
+        let startupPage = lazyPage (fun () -> new StartupView(writeToLog)) (fun _ -> true)
+        // The controller exists from the start: the sidebar countdown and window closing use it.
+        // The page loads the saved settings into it, so open the page before starting monitoring.
         let sleepPlatform = SleepPlatform.WindowsSleepPlatform(writeToLog) :> ISleepPlatform
         let sleepController = new SleepController(sleepPlatform, writeToLog)
-        let sleepView = new SleepView(sleepController, writeToLog, Path.Combine(AppFiles.dataDirectory(), "sleep-settings.json"))
-        this.Closed.Add(fun _ -> (sleepView :> IDisposable).Dispose())
-        async {
-            try
-                let! enabled = SleepPlatform.startupEnabled() |> Async.AwaitTask
-                sleepView.SetStartupState(enabled)
-            with ex -> writeToLog ("Could not query sleep sign-in preference: " + ex.Message)
-        } |> Async.StartImmediate
+        let sleepPage =
+            lazyPage (fun () ->
+                let view = new SleepView(sleepController, writeToLog, Path.Combine(AppFiles.dataDirectory(), "sleep-settings.json"))
+                async {
+                    try
+                        let! enabled = SleepPlatform.startupEnabled() |> Async.AwaitTask
+                        view.SetStartupState(enabled)
+                    with ex -> writeToLog ("Could not query sleep sign-in preference: " + ex.Message)
+                } |> Async.StartImmediate
+                view) (fun _ -> true)
+        this.Closed.Add(fun _ -> if not sleepPage.IsValueCreated then (sleepController :> IDisposable).Dispose())
 
         // Navigation: a Synthora TreeMenu replaces the hand-rolled sidebar + view switcher.
         // Selecting an item both shows its Content and (via SelectionChanged below) triggers
         // the equivalent side effects the old button-click handlers used to run.
         let dashItem    = makeNavItem "Dashboard" DASH_SVG dashboardView NavDashboard
-        let spaceMapItem = makeNavItem "Space map" SPACE_MAP_SVG (spaceMapView :> Control) NavSpaceMap
-        let sourcesItem = makeNavItem "Sources" SYS_SVG recoveryView.SourcesPage NavRecoverySources
-        let recoveredItem = makeNavItem "Recovered files" RECOVERED_FILES_SVG recoveryView.ResultsPage NavRecoveredFiles
+        let spaceMapItem = makePageItem "Space map" SPACE_MAP_SVG NavSpaceMap (fun () -> spaceMapPage.Value)
+        let sourcesItem = makePageItem "Sources" SYS_SVG NavRecoverySources (fun () -> recoveryPages.Value.RefreshIfEmpty(); recoveryPages.Value.SourcesPage)
+        let recoveredItem = makePageItem "Recovered files" RECOVERED_FILES_SVG NavRecoveredFiles (fun () -> recoveryPages.Value.ResultsPage)
         let termItem    = makeNavItem "Command Center" TERM_SVG terminalView NavTerminal
         let sysItem     = makeNavItem "System Cleanup" SYS_SVG cleanerView (NavCleaner SystemTemporary)
-        let browserItem = makeNavItem "Browsers" BROWSER_SVG (browserAnalysis :> Control) NavBrowsers
+        let browserItem = makePageItem "Browsers" BROWSER_SVG NavBrowsers (fun () -> browserAnalysis.Value)
+        let browserCleanupItem = makeNavItem "Browser Cleanup" CLEAN_SVG cleanerView (NavCleaner BrowserCache)
         let appsItem    = makeNavItem "Applications" APPS_SVG cleanerView (NavCleaner ApplicationCache)
         let devToolsItem = makeNavItem "Developer tools" DEV_TOOLS_SVG cleanerView (NavCleaner DevelopmentTools)
         let privacyItem = makeNavItem "Privacy Data" PRIVACY_SVG cleanerView (NavCleaner PrivacyData)
         let gameItem    = makeNavItem "Gaming & GPU" GAME_SVG cleanerView (NavCleaner GamingCache)
-        let leftoversItem = makeNavItem "Windows leftovers" LEFTOVERS_SVG (windowsLeftoversView :> Control) NavWindowsLeftovers
-        let virtualDisksItem = makeNavItem "WSL & Docker" VIRTUAL_DISKS_SVG (virtualDisksView :> Control) NavVirtualDisks
-        let installedAppsItem = makeNavItem "Installed apps" INSTALLED_APPS_SVG (installedAppsView :> Control) NavInstalledApps
-        let startupItem = makeNavItem "Startup" STARTUP_SVG (startupView :> Control) NavStartup
-        let driverItem  = makeNavItem "Drivers" DRIVER_SVG (driversView :> Control) NavDrivers
-        let optimizeItem = makeNavItem "Optimize" OPTIMIZE_SVG (optimizeView :> Control) NavOptimize
-        let sleepItem = makeNavItem "Sleep" HIST_SVG (sleepView :> Control) NavSleep
+        let leftoversItem = makePageItem "Windows leftovers" LEFTOVERS_SVG NavWindowsLeftovers (fun () -> windowsLeftoversPage.Value)
+        let virtualDisksItem = makePageItem "WSL & Docker" VIRTUAL_DISKS_SVG NavVirtualDisks (fun () -> virtualDisksPage.Value.ScanIfNeeded(); virtualDisksPage.Value)
+        let installedAppsItem = makePageItem "Installed apps" INSTALLED_APPS_SVG NavInstalledApps (fun () -> installedAppsPage.Value.ScanIfNeeded(); installedAppsPage.Value)
+        let startupItem = makePageItem "Startup" STARTUP_SVG NavStartup (fun () -> startupPage.Value.ScanIfNeeded(); startupPage.Value)
+        let driverItem  = makePageItem "Drivers" DRIVER_SVG NavDrivers (fun () -> driversPage.Value)
+        let optimizeItem = makePageItem "Optimize" OPTIMIZE_SVG NavOptimize (fun () -> optimizePage.Value)
+        let sleepItem = makePageItem "Sleep" HIST_SVG NavSleep (fun () -> sleepPage.Value)
 
-        let treeMenu = TreeMenu(Header = "PLUMBYR")
+        let treeMenu = TreeMenu(Header = "PLUMBYR", HeaderBackground = windowBg)
         treeMenu.PaneHeader <- header
         treeMenu.Items.Add(dashItem) |> ignore
         treeMenu.Items.Add(spaceMapItem) |> ignore
@@ -495,6 +687,7 @@ type MainWindow() as this =
         treeMenu.Items.Add(termItem) |> ignore
         treeMenu.Items.Add(sysItem) |> ignore
         treeMenu.Items.Add(browserItem) |> ignore
+        treeMenu.Items.Add(browserCleanupItem) |> ignore
         treeMenu.Items.Add(appsItem) |> ignore
         treeMenu.Items.Add(devToolsItem) |> ignore
         treeMenu.Items.Add(privacyItem) |> ignore
@@ -512,7 +705,7 @@ type MainWindow() as this =
         let runExportHistory () =
             async {
                 let options = FilePickerSaveOptions(
-                    Title = "Export Terminal Logs",
+                    Title = "Export the activity log",
                     SuggestedFileName = "plumbyr_logs.txt",
                     DefaultExtension = "txt",
                     FileTypeChoices = [| FilePickerFileType("Text Files", Patterns = [| "*.txt" |]) |])
@@ -521,20 +714,25 @@ type MainWindow() as this =
 
                 if box file <> null then
                     try
+                        logFeed.Flush()
                         let logs = logEditor.Text
                         use! stream = file.OpenWriteAsync() |> Async.AwaitTask
                         use sw = new StreamWriter(stream)
-                        sw.WriteLine("PLUMBYR TERMINAL EXPORT")
+                        sw.WriteLine("PLUMBYR ACTIVITY LOG")
                         sw.WriteLine(sprintf "Generated on: %O" DateTime.Now)
                         sw.WriteLine("==========================================")
                         sw.Write(logs)
 
                         Dispatcher.UIThread.Post(fun () ->
                             treeMenu.SelectedItem <- termItem
-                            writeToLog (sprintf "Terminal logs exported to: %s" file.Name)
-                            writeToLog "--- EXPORT COMPLETE ---")
+                            commandTabs.SelectedItem <- logTab
+                            writeToLog (sprintf "Activity log exported to: %s" file.Name)
+                            writeToLog "--- EXPORT COMPLETE ---"
+                            PageKit.tip this (sprintf "Logs exported to %s" file.Name))
                     with ex ->
-                        Dispatcher.UIThread.Post(fun () -> writeToLog (sprintf "ERROR EXPORTING LOGS: %s" ex.Message))
+                        Dispatcher.UIThread.Post(fun () ->
+                            writeToLog (sprintf "ERROR EXPORTING LOGS: %s" ex.Message)
+                            PageKit.tipError this "The logs could not be exported.")
             } |> Async.StartImmediate
 
         // Export History lives in the pane footer since it's an action, not a page.
@@ -552,13 +750,9 @@ type MainWindow() as this =
         this.Closed.Add(fun _ -> sleepBannerSubscription.Dispose())
         paneFooter.Children.AddRange [sleepCountdownText; cancelSleep; exportBtn]
         treeMenu.PaneFooter <- paneFooter
-        exportBtn.Click.Add(fun _ -> writeToLog "> export"; runExportHistory())
+        exportBtn.Click.Add(fun _ -> runExportHistory())
 
-        openCleanupFromBrowsers <- fun () ->
-            treeMenu.SelectedItem <- sysItem
-            currentCategory <- Some BrowserCache
-            categoryTitle.Text <- "BROWSER CLEANUP"
-            this.PopulateTargets()
+        openCleanupFromBrowsers <- fun () -> treeMenu.SelectedItem <- browserCleanupItem
 
         let categoryTitleFor = function
             | SystemTemporary -> "SYSTEM CLEANUP"
@@ -574,333 +768,89 @@ type MainWindow() as this =
             | :? TreeMenuItem as item ->
                 match item.Tag with
                 | :? NavKey as key ->
+                    fillPage key
+                    setDashboardVisible (key = NavDashboard)
                     match key with
                     | NavDashboard ->
                         currentCategory <- None
                         categoryTitle.Text <- "DASHBOARD"
-                        writeToLog "Switching to Dashboard..."
                     | NavTerminal ->
                         currentCategory <- None
                         categoryTitle.Text <- "COMMAND CENTER"
-                        writeToLog "Switching to Command Center..."
+                        focusPrompt ()
                     | NavCleaner cat ->
                         currentCategory <- Some cat
                         categoryTitle.Text <- categoryTitleFor cat
-                        writeToLog (sprintf "Switching to %s..." (categoryTitleFor cat))
                         this.PopulateTargets()
                     | NavBrowsers ->
                         currentCategory <- None
                         categoryTitle.Text <- "BROWSER ANALYSIS"
-                        writeToLog "Switching to Browser Analysis..."
                     | NavSpaceMap ->
                         currentCategory <- None
                         categoryTitle.Text <- "SPACE MAP"
-                        writeToLog "Switching to Space Map..."
                     | NavRecoverySources ->
                         currentCategory <- None
                         categoryTitle.Text <- "SOURCES"
-                        recoveryView.RefreshIfEmpty()
                     | NavRecoveredFiles ->
                         currentCategory <- None
                         categoryTitle.Text <- "RECOVERED FILES"
                     | NavWindowsLeftovers ->
                         currentCategory <- None
                         categoryTitle.Text <- "WINDOWS LEFTOVERS"
-                        writeToLog "Switching to Windows leftovers..."
                     | NavVirtualDisks ->
                         currentCategory <- None
                         categoryTitle.Text <- "WSL & DOCKER"
-                        writeToLog "Switching to WSL & Docker..."
-                        virtualDisksView.ScanIfNeeded()
                     | NavInstalledApps ->
                         currentCategory <- None
                         categoryTitle.Text <- "INSTALLED APPS"
-                        writeToLog "Switching to Installed apps..."
-                        installedAppsView.ScanIfNeeded()
                     | NavStartup ->
                         currentCategory <- None
                         categoryTitle.Text <- "STARTUP"
-                        writeToLog "Switching to Startup..."
-                        startupView.ScanIfNeeded()
                     | NavDrivers ->
                         currentCategory <- None
                         categoryTitle.Text <- "DRIVERS"
-                        writeToLog "Switching to Drivers..."
                     | NavOptimize ->
                         currentCategory <- None
                         categoryTitle.Text <- "OPTIMIZE"
-                        writeToLog "Switching to Optimize..."
                     | NavSleep ->
                         currentCategory <- None
                         categoryTitle.Text <- "SLEEP"
-                        writeToLog "Switching to Sleep..."
                 | _ -> ()
             | _ -> ())
 
         let selectNav (item: TreeMenuItem) = treeMenu.SelectedItem <- item
+        cleanupAction.Click.Add(fun _ -> selectNav sysItem)
+        spaceMapAction.Click.Add(fun _ -> selectNav spaceMapItem)
+        driversAction.Click.Add(fun _ -> selectNav driverItem)
+        startupAction.Click.Add(fun _ -> selectNav startupItem)
 
-        let printHelpGuide (topic: string) =
-            match topic.Trim().ToLowerInvariant() with
-            | "repair" | "dism" | "sfc" ->
-                writeToLog "======================================================================"
-                writeToLog "                   SYSTEM REPAIR & SERVICING COMMANDS                 "
-                writeToLog "======================================================================"
-                writeToLog "  sfc /scannow       - Scan & repair corrupted Windows system files"
-                writeToLog "  dism-health        - Fast health check of Windows component store"
-                writeToLog "  dism-scan          - Deep scan for component store corruption"
-                writeToLog "  dism /online /cleanup-image /restorehealth"
-                writeToLog "                     - Download & restore damaged components via WU"
-                writeToLog "  dism-clean         - Purge superseded updates & reclaim disk space"
-                writeToLog "  chkdsk C: /scan    - Online NTFS file system scan without reboot"
-                writeToLog "======================================================================"
-            | "net" | "network" ->
-                writeToLog "======================================================================"
-                writeToLog "                    NETWORK & CONNECTIVITY COMMANDS                   "
-                writeToLog "======================================================================"
-                writeToLog "  flushdns           - Flush and reset DNS resolver cache"
-                writeToLog "  netreset           - Reset Winsock & TCP/IP stack to factory defaults"
-                writeToLog "  ipconfig /all      - Detailed network adapter configuration"
-                writeToLog "  netstat -ano       - Display active listening ports & PID owners"
-                writeToLog "  ping 8.8.8.8       - Test connection and latency to Google DNS"
-                writeToLog "  ps Test-NetConnection -ComputerName google.com -Port 443"
-                writeToLog "                     - Test TCP port reachability via PowerShell"
-                writeToLog "======================================================================"
-            | "ps" | "powershell" ->
-                writeToLog "======================================================================"
-                writeToLog "                     POWERSHELL POWER-USER CMDLETS                    "
-                writeToLog "======================================================================"
-                writeToLog "  ps <script>        - Execute any PowerShell command as Administrator"
-                writeToLog "  top-cpu            - Show top 10 CPU-consuming processes"
-                writeToLog "  top-ram            - Show top 10 RAM-consuming processes"
-                writeToLog "  disk-health        - Check physical disk health status & media type"
-                writeToLog "  ps Get-Service | Where-Object Status -eq 'Running'"
-                writeToLog "                     - List all currently running background services"
-                writeToLog "  ps Get-ComputerInfo | Select-Object WindowsProductName, BiosBIOSVersion"
-                writeToLog "                     - Display motherboard BIOS & OS build info"
-                writeToLog "======================================================================"
-            | "power" | "disk" ->
-                writeToLog "======================================================================"
-                writeToLog "                      HARDWARE & STORAGE POWER TOOLS                  "
-                writeToLog "======================================================================"
-                writeToLog "  battery            - Generate detailed battery health report (HTML)"
-                writeToLog "  sleep / goodnight  - Open sleep monitoring, QuickOff and diagnostics"
-                writeToLog "  trim               - Send TRIM command to SSD (defrag C: /O)"
-                writeToLog "  hibernation-off    - Disable hibernation & delete hiberfil.sys (frees GBs)"
-                writeToLog "  hibernation-on     - Re-enable hibernation"
-                writeToLog "  reboot-bios        - Reboot directly into UEFI / BIOS settings"
-                writeToLog "======================================================================"
-            | _ ->
-                writeToLog "======================================================================"
-                writeToLog "                PLUMBYR ELEVATED COMMAND CENTER GUIDE                 "
-                writeToLog "======================================================================"
-                writeToLog "  [ELEVATED ADMIN] Running with full Administrator privileges."
-                writeToLog "  Supports CMD commands, PowerShell cmdlets, and built-in shortcuts."
-                writeToLog ""
-                writeToLog "[QUICK POWER SHORTCUTS]"
-                writeToLog "  flushdns           - Flush DNS resolver cache (ipconfig /flushdns)"
-                writeToLog "  netreset           - Reset Winsock & TCP/IP network stack"
-                writeToLog "  dism-health        - Fast check for Windows component store corruption"
-                writeToLog "  dism-clean         - Purge old Windows Update packages (frees GBs)"
-                writeToLog "  sfc                - Scan & fix corrupted Windows system files"
-                writeToLog "  trim               - Optimize / TRIM SSD drives (defrag C: /O)"
-                writeToLog "  battery            - Generate battery wear & health HTML report"
-                writeToLog "  top-cpu / top-ram  - View top 10 processes by CPU or RAM usage"
-                writeToLog "  disk-health        - Query physical disk health & media types"
-                writeToLog "  reboot-bios        - Reboot computer directly into UEFI / BIOS"
-                writeToLog ""
-                writeToLog "[POWERSHELL SUPPORT]"
-                writeToLog "  Prefix any command with 'ps ' or run cmdlets directly:"
-                writeToLog "  e.g.: ps Get-Service | Where-Object Status -eq 'Running'"
-                writeToLog "  e.g.: ps Test-NetConnection -ComputerName google.com -Port 443"
-                writeToLog ""
-                writeToLog "[PLUMBYR SHORTCUTS]"
-                writeToLog "  drivers            - Open Driver Management & Updates view"
-                writeToLog "  optimize           - Open Windows Optimization view"
-                writeToLog "  clean              - Open System Cleanup view"
-                writeToLog "  leftovers          - Open Windows leftovers (Disk Cleanup handlers)"
-                writeToLog "  dev / devtools     - Open Developer tools (package, build and editor caches)"
-                writeToLog "  wsl / docker       - Open WSL & Docker disk compaction"
-                writeToLog "  apps / uninstall   - Open Installed apps"
-                writeToLog "  startup            - Open Startup apps and sign-in tasks"
-                writeToLog "  dashboard          - Return to System Overview dashboard"
-                writeToLog "  export             - Export terminal logs to a text file"
-                writeToLog "  clear / cls        - Clear the terminal screen"
-                writeToLog ""
-                writeToLog "Sub-guides: 'help repair', 'help net', 'help ps', 'help power'"
-                writeToLog "For raw Windows DOS command index, type: doshelp"
-                writeToLog "======================================================================"
+        let runInPrompt command =
+            commandTabs.SelectedItem <- promptTab
+            commandPrompt.Run command
+        flushDnsQuickBtn.Click.Add(fun _ -> runInPrompt "flushdns")
+        dismHealthQuickBtn.Click.Add(fun _ -> runInPrompt "dism-health")
+        topProcQuickBtn.Click.Add(fun _ -> runInPrompt "top-cpu")
+        batteryQuickBtn.Click.Add(fun _ -> runInPrompt "battery")
+        clearLogBtn.Click.Add(fun _ ->
+            if Object.ReferenceEquals(commandTabs.SelectedItem, logTab) then
+                logFeed.Clear()
+                logEditor.Clear()
+            else commandPrompt.Run "cls")
 
-        let executeShellCommand (cmd: string) (isPowerShell: bool) =
-            Thread(fun () ->
-                try
-                    let psi =
-                        if isPowerShell then
-                            let psi = ProcessStartInfo("powershell.exe")
-                            psi.ArgumentList.Add("-NoProfile")
-                            psi.ArgumentList.Add("-NonInteractive")
-                            psi.ArgumentList.Add("-Command")
-                            psi.ArgumentList.Add(cmd)
-                            psi
-                        else
-                            let psi = ProcessStartInfo("cmd.exe")
-                            psi.ArgumentList.Add("/c")
-                            psi.ArgumentList.Add(cmd)
-                            psi
-                    psi.RedirectStandardOutput <- true
-                    psi.RedirectStandardError <- true
-                    psi.UseShellExecute <- false
-                    psi.CreateNoWindow <- true
-                    let proc = Process.Start(psi)
-                    proc.OutputDataReceived.Add(fun args -> if box args.Data <> null then writeToLog args.Data)
-                    proc.ErrorDataReceived.Add(fun args -> if box args.Data <> null then writeToLog (sprintf "ERR: %s" args.Data))
-                    proc.BeginOutputReadLine()
-                    proc.BeginErrorReadLine()
-                    proc.WaitForExit()
-                    writeToLog (sprintf "--- PROCESS EXITED WITH CODE %d ---" proc.ExitCode)
-                with ex -> writeToLog (sprintf "EXECUTION ERROR: %s" ex.Message)
-            ).Start()
-
-        let rec executeCommand (input: string) =
-            let trimmed = input.Trim()
-            if not (String.IsNullOrWhiteSpace trimmed) then
-                let lower = trimmed.ToLowerInvariant()
-                if lower = "drivers" || lower = "driver" then
-                    writeToLog "> drivers"
-                    selectNav driverItem
-                elif lower = "optimize" || lower = "optimise" then
-                    writeToLog "> optimize"
-                    selectNav optimizeItem
-                elif lower = "clean" || lower = "cleanup" then
-                    writeToLog "> clean"
-                    selectNav sysItem
-                elif lower = "dashboard" || lower = "dash" then
-                    writeToLog "> dashboard"
-                    selectNav dashItem
-                elif lower = "browsers" || lower = "browser" then
-                    writeToLog "> browsers"
-                    selectNav browserItem
-                elif lower = "sleep" || lower = "goodnight" then
-                    writeToLog "> sleep"
-                    selectNav sleepItem
-                elif lower = "startup" then
-                    writeToLog "> startup"
-                    selectNav startupItem
-                elif lower = "apps" || lower = "uninstall" then
-                    writeToLog "> apps"
-                    selectNav installedAppsItem
-                elif lower = "wsl" || lower = "docker" then
-                    writeToLog "> wsl"
-                    selectNav virtualDisksItem
-                elif lower = "leftovers" then
-                    writeToLog "> leftovers"
-                    selectNav leftoversItem
-                elif lower = "dev" || lower = "devtools" || lower = "developer" then
-                    writeToLog "> devtools"
-                    selectNav devToolsItem
-                elif lower = "export" then
-                    writeToLog "> export"
-                    runExportHistory()
-                elif lower = "clear" || lower = "cls" then
-                    logEditor.Clear()
-                    writeToLog "--- OUTPUT CLEARED ---"
-                elif lower = "help" then
-                    writeToLog "> help"
-                    printHelpGuide ""
-                elif lower.StartsWith("help ") then
-                    let topic = trimmed.Substring(5).Trim()
-                    writeToLog (sprintf "> help %s" topic)
-                    printHelpGuide topic
-                elif lower = "doshelp" then
-                    writeToLog "> doshelp"
-                    executeShellCommand "help" false
-                else
-                    let (cmdToRun, isPowerShell) =
-                        match lower with
-                        | "flushdns" -> ("ipconfig /flushdns", false)
-                        | "netreset" -> ("netsh winsock reset && netsh int ip reset", false)
-                        | "trim" | "trim-ssd" -> ("defrag C: /O", false)
-                        | "dism-health" -> ("dism /online /cleanup-image /checkhealth", false)
-                        | "dism-scan" -> ("dism /online /cleanup-image /scanhealth", false)
-                        | "dism-clean" -> ("dism /online /cleanup-image /startcomponentcleanup", false)
-                        | "sfc" | "repair-system" -> ("sfc /scannow", false)
-                        | "hibernation-off" -> ("powercfg /hibernate off", false)
-                        | "hibernation-on" -> ("powercfg /hibernate on", false)
-                        | "battery" | "batteryreport" ->
-                            let reportPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "battery_report.html")
-                            (sprintf "powercfg /batteryreport /output \"%s\"" reportPath, false)
-                        | "reboot-bios" | "uefi" -> ("shutdown /r /fw /t 5", false)
-                        | "top-cpu" ->
-                            ("Get-Process | Sort-Object CPU -Descending | Select-Object -First 10 -Property Id, ProcessName, @{Name='CPU(s)';Expression={'{0:N2}' -f $_.CPU}}, @{Name='RAM(MB)';Expression={'{0:N1}' -f ($_.WorkingSet64/1MB)}} | Format-Table -AutoSize", true)
-                        | "top-ram" ->
-                            ("Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10 -Property Id, ProcessName, @{Name='RAM(MB)';Expression={'{0:N1}' -f ($_.WorkingSet64/1MB)}} | Format-Table -AutoSize", true)
-                        | "disk-health" ->
-                            ("Get-PhysicalDisk | Format-Table -AutoSize FriendlyName, MediaType, HealthStatus, OperationalStatus, @{Name='Size(GB)';Expression={'{0:N1}' -f ($_.Size/1GB)}}", true)
-                        | _ ->
-                            if trimmed.StartsWith("ps ", StringComparison.OrdinalIgnoreCase) then
-                                (trimmed.Substring(3).Trim(), true)
-                            elif trimmed.StartsWith("powershell ", StringComparison.OrdinalIgnoreCase) then
-                                (trimmed.Substring(11).Trim(), true)
-                            elif trimmed.StartsWith("Get-", StringComparison.OrdinalIgnoreCase) ||
-                                 trimmed.StartsWith("Set-", StringComparison.OrdinalIgnoreCase) ||
-                                 trimmed.StartsWith("Test-", StringComparison.OrdinalIgnoreCase) ||
-                                 trimmed.StartsWith("Restart-", StringComparison.OrdinalIgnoreCase) ||
-                                 trimmed.StartsWith("Start-", StringComparison.OrdinalIgnoreCase) ||
-                                 trimmed.StartsWith("Stop-", StringComparison.OrdinalIgnoreCase) ||
-                                 trimmed.StartsWith("$") then
-                                (trimmed, true)
-                            else
-                                (trimmed, false)
-
-                    let promptPrefix = if isPowerShell then "PS >" else "CMD >"
-                    writeToLog (sprintf "%s %s" promptPrefix trimmed)
-                    executeShellCommand cmdToRun isPowerShell
-
-        let runCommandInput () =
-            if not (String.IsNullOrWhiteSpace(inputField.Text)) then
-                let cmd = inputField.Text.Trim()
-                inputField.Text <- ""
-                executeCommand cmd
-
-        inputField.KeyDown.Add(fun e ->
-            if e.Key = Avalonia.Input.Key.Enter then
-                runCommandInput()
-        )
-
-        runCommandBtn.Click.Add(fun _ -> runCommandInput())
-        helpQuickBtn.Click.Add(fun _ -> executeCommand "help")
-        flushDnsQuickBtn.Click.Add(fun _ -> executeCommand "flushdns")
-        dismHealthQuickBtn.Click.Add(fun _ -> executeCommand "dism-health")
-        topProcQuickBtn.Click.Add(fun _ -> executeCommand "top-cpu")
-        batteryQuickBtn.Click.Add(fun _ -> executeCommand "battery")
-        clearLogBtn.Click.Add(fun _ -> executeCommand "clear")
-
-        let loadSystemInfo () =
+        // These don't change while the app is open, so they are read once, off the UI thread.
+        Task.Run(fun () ->
             try
-                let info = SystemInfo.getFullReport()
-                // Post, not Invoke: a busy UI thread must not park timer threads.
+                let info = SystemInfo.getSummary()
                 Dispatcher.UIThread.Post(fun () ->
                     osVal.Text <- info.OS
                     cpuVal.Text <- info.Processor
                     ramVal.Text <- info.Memory
-                    gpuVal.Text <- info.GPU
-                    healthVal.Text <- "READY"
-                    healthCircle.Value <- 85
-                    healthValueTxt.Text <- "85%"
-                )
-            with _ -> ()
-
-        // Real-time Hardware Monitor Timer. The WMI queries can outlast the interval, so the
-        // timer re-arms only after each refresh finishes instead of overlapping runs.
-        let statsTimer = new System.Timers.Timer(2000.0)
-        statsTimer.Elapsed.Add(fun _ ->
-            loadSystemInfo()
-            statsTimer.Start())
-        statsTimer.AutoReset <- false
-        statsTimer.Enabled <- true
-        loadSystemInfo()
+                    gpuVal.Text <- info.GPU)
+            with ex -> Log.Warning(ex, "Could not read system information")) |> ignore
 
         let runSystemDiagnostics () =
             selectNav termItem
+            commandTabs.SelectedItem <- logTab
             writeToLog "--- GENERATING SYSTEM DIAGNOSTICS ---"
             Thread(fun () ->
                 try
@@ -926,16 +876,49 @@ type MainWindow() as this =
             this.PopulateTargets()
         )
 
+        // One analysis or cleanup at a time: they share the scan engine and its statistics.
+        // This state belongs to the UI thread.
+        let mutable cleanerCts : CancellationTokenSource option = None
+        let mutable cleaning = false
+        let mutable closeAfterCleaning = false
+        let mutable windowClosed = false
+        let beginCleanerWork () =
+            let cts = new CancellationTokenSource()
+            cleanerCts <- Some cts
+            for button in [ scanBtn; executeBtn; selectAllBtn; selectNoneBtn ] do button.IsEnabled <- false
+            cts
+        let endCleanerWork () =
+            cleanerCts |> Option.iter (fun cts -> cts.Dispose())
+            cleanerCts <- None
+            cleaning <- false
+            for button in [ scanBtn; executeBtn; selectAllBtn; selectNoneBtn ] do button.IsEnabled <- true
+            if closeAfterCleaning then
+                closeAfterCleaning <- false
+                this.Close()
+        // A cleanup finishes the file it is on and saves its totals before the window closes.
+        this.Closing.Add(fun args ->
+            if cleaning then
+                args.Cancel <- true
+                closeAfterCleaning <- true
+                actionStatusTxt.Text <- "Stopping the cleanup, then closing..."
+                cleanerCts |> Option.iter (fun cts -> cts.Cancel()))
+        this.Closed.Add(fun _ ->
+            windowClosed <- true
+            cleanerCts |> Option.iter (fun cts -> cts.Cancel()))
+
         scanBtn.Click.Add(fun _ ->
+          if cleanerCts.IsNone then
+            let cts = beginCleanerWork()
             actionStatusTxt.Text <- "Analyzing every group on this page..."
             writeToLog "--- STARTING CLEANER ANALYSIS ---"
             // Every group is measured, ticked or not, so "Check first" and privacy groups show
             // their size before anyone ticks them; only the ticked ones count as reclaimable.
             let targets = targetsForCurrentCategory()
             let ticked = HashSet<string>(selectedGroups)
-            Thread(fun () ->
+            Task.Run(fun () ->
                 try
-                    let results = scanEngine.AnalyzeTargets(targets)
+                    let results = scanEngine.AnalyzeTargets(targets, cts.Token)
+                    cts.Token.ThrowIfCancellationRequested()
                     let chosen = results |> List.filter (fun r -> ticked.Contains(groupKey r.Target))
                     let bytes = chosen |> List.sumBy (fun r -> r.EstimatedBytes)
                     let files = chosen |> List.sumBy (fun r -> r.FileCount)
@@ -947,173 +930,126 @@ type MainWindow() as this =
                         totalFilesTxt.Text <- sprintf "FILES: %d" files
                         foundItemsTxt.Text <- sprintf "FOUND: %d PATHS" found
                         actionStatusTxt.Text <- sprintf "%s reclaimable across %d files." (formatBytes bytes) files
-                        reclaimVal.Text <- formatBytes bytes
-                        filesVal.Text <- string files
-                        healthVal.Text <- "REVIEW"
-                        healthCircle.Value <- 72
-                        healthValueTxt.Text <- "72%"
                         this.PopulateTargets()
+                        endCleanerWork()
                     )
-                with ex -> writeToLog (sprintf "ANALYSIS ERROR: %s" ex.Message)
-            ).Start()
+                with ex ->
+                    if not cts.IsCancellationRequested then writeToLog (sprintf "ANALYSIS ERROR: %s" ex.Message)
+                    Dispatcher.UIThread.Post(fun () ->
+                        actionStatusTxt.Text <- "Analysis didn't finish. See the activity log in Command Center."
+                        endCleanerWork())
+            ) |> ignore
         )
+
+        let runCleanup (targets: CleanTarget list) (pageTargets: CleanTarget list) (ct: CancellationToken) =
+            cleaning <- true
+            writeToLog (sprintf "--- CLEANING %d SELECTED RULE PATHS ---" targets.Length)
+            actionStatusTxt.Text <- "Cleaning selected items..."
+            Task.Run(fun () ->
+                try
+                    scanEngine.CleanTargets(targets, ct)
+                    scanEngine.SaveStatsToDatabase()
+                    let stats = scanEngine.GetStats()
+                    // Rescan here on the worker; it walks every rule path on the page
+                    // again, so the groups left unticked keep showing their sizes.
+                    let rescanned = if ct.IsCancellationRequested then [] else scanEngine.AnalyzeTargets(pageTargets, ct)
+                    Dispatcher.UIThread.Post(fun () ->
+                        let freedSize = formatBytes stats.BytesFreed
+                        let unread = if stats.Errors > 0 then sprintf " %d folder(s) couldn't be read; the log names them." stats.Errors else ""
+                        totalFreedTxt.Text <- sprintf "RECLAIMED: %s" freedSize
+                        totalFilesTxt.Text <- sprintf "FILES PURGED: %d" stats.FilesDeleted
+                        actionStatusTxt.Text <- sprintf "Cleaned %d files and reclaimed %s.%s" stats.FilesDeleted freedSize unread
+                        showHistory()
+                        writeToLog (sprintf "CLEAN %s. Total reclaimed: %s" (if ct.IsCancellationRequested then "STOPPED" else "COMPLETE") freedSize)
+                        currentScanResults <- rescanned
+                        this.PopulateTargets()
+                        endCleanerWork()
+                    )
+                with ex ->
+                    writeToLog (sprintf "PURGE ERROR: %s" ex.Message)
+                    Dispatcher.UIThread.Post(fun () ->
+                        actionStatusTxt.Text <- "The cleanup didn't finish. See the activity log in Command Center."
+                        endCleanerWork())
+            ) |> ignore
 
         executeBtn.Click.Add(fun _ ->
             let targets = selectedTargetsForCurrentCategory()
             let pageTargets = targetsForCurrentCategory()
-            if targets.IsEmpty then
+            if cleanerCts.IsSome then ()
+            elif targets.IsEmpty then
                 actionStatusTxt.Text <- "Select at least one item to clean."
             else
+                let cts = beginCleanerWork()
                 let groups = targets |> List.distinctBy groupKey
                 let checkFirst = groups |> List.filter (fun t -> t.CheckFirst) |> List.map (fun t -> t.Name)
-                let skippedOpen =
-                    groups
-                    |> List.choose (fun t -> t.CloseFirst |> Option.filter CleanTargets.isOpen |> Option.map (fun close -> t.Name, close.App))
-                let prompt =
-                    String.concat "" [
-                        sprintf "This will permanently delete files from %d selected group(s). This cannot be undone." groups.Length
-                        if not checkFirst.IsEmpty then
-                            sprintf "\n\nCheck first: %s. Each one's note says what you'll have to download, rebuild or re-index afterwards." (String.Join(", ", checkFirst))
-                        for (name, app) in skippedOpen do
-                            sprintf "\n\n%s is open, so %s will be skipped. Close it first to include it." (CleanTargets.sentenceStart app) name ]
-                async {
-                    let! result =
-                        AlertDialog.ShowAsync(
-                            prompt,
-                            "Confirm Cleanup",
-                            DialogButton.YesNo,
-                            IconType.Warning) |> Async.AwaitTask
-                    if result = DialogResult.Yes then
-                        writeToLog (sprintf "--- CLEANING %d SELECTED RULE PATHS ---" targets.Length)
-                        actionStatusTxt.Text <- "Cleaning selected items..."
-                        Thread(fun () ->
-                            try
-                                scanEngine.CleanTargets(targets)
-                                scanEngine.SaveStatsToDatabase()
-                                let stats = scanEngine.GetStats()
-                                // Rescan here on the worker; it walks every rule path on the page
-                                // again, so the groups left unticked keep showing their sizes.
-                                let rescanned = scanEngine.AnalyzeTargets(pageTargets)
-                                Dispatcher.UIThread.Post(fun () ->
-                                    let freedSize = formatBytes stats.BytesFreed
-                                    totalFreedTxt.Text <- sprintf "RECLAIMED: %s" freedSize
-                                    totalFilesTxt.Text <- sprintf "FILES PURGED: %d" stats.FilesDeleted
-                                    actionStatusTxt.Text <- sprintf "Cleaned %d files and reclaimed %s." stats.FilesDeleted freedSize
-                                    reclaimVal.Text <- freedSize
-                                    filesVal.Text <- string stats.FilesDeleted
-                                    writeToLog (sprintf "CLEAN COMPLETE. Total reclaimed: %s" freedSize)
-                                    healthVal.Text <- "CLEAN"
-                                    healthVal.Foreground <- success
-                                    healthCircle.Value <- 100
-                                    healthValueTxt.Text <- "100%"
-                                    currentScanResults <- rescanned
-                                    this.PopulateTargets()
-                                )
-                            with ex -> writeToLog (sprintf "PURGE ERROR: %s" ex.Message)
-                        ).Start()
-                } |> Async.StartImmediate
+                task {
+                    let! approved = task {
+                        try
+                            let! running = Task.Run<HashSet<string>>(fun () -> CleanTargets.runningProcesses())
+                            let skippedOpen =
+                                groups
+                                |> List.choose (fun t -> t.CloseFirst |> Option.filter (CleanTargets.isOpen running) |> Option.map (fun close -> t.Name, close.App))
+                            let prompt =
+                                String.concat "" [
+                                    sprintf "This will permanently delete files from %d selected group(s). This cannot be undone." groups.Length
+                                    if not checkFirst.IsEmpty then
+                                        sprintf "\n\nCheck first: %s. Each one's note says what you'll lose, or have to download, rebuild or re-index afterwards." (String.Join(", ", checkFirst))
+                                    for (name, app) in skippedOpen do
+                                        sprintf "\n\n%s is open, so %s will be skipped. Close it first to include it." (CleanTargets.sentenceStart app) name ]
+                            let! result = AlertDialog.ShowAsync(prompt, "Confirm Cleanup", DialogButton.YesNo, IconType.Warning)
+                            return result = DialogResult.Yes
+                        with ex ->
+                            writeToLog (sprintf "CLEANUP ERROR: %s" ex.Message)
+                            return false }
+                    if approved && not windowClosed then runCleanup targets pageTargets cts.Token
+                    else endCleanerWork()
+                } |> ignore
         )
 
         this.Content <- AlertDialogHost(Content = treeMenu)
 
-        loadSystemInfo()
-        this.PopulateTargets()
         dashItem.IsSelected <- true
         if Environment.GetCommandLineArgs() |> Array.contains "--sleep-monitor" then
             selectNav sleepItem
-            sleepController.Start() |> ignore
+            // Without the page the saved settings aren't loaded; don't monitor with the defaults.
+            if sleepPage.IsValueCreated then sleepController.Start() |> ignore
 
-    member private this.PopulateTargets() =
-        targetsList.Children.Clear()
+    /// Refreshes the open cleaner page. Does nothing on other pages: opening a cleaner page calls it.
+    member private this.PopulateTargets() = if currentCategory.IsSome then this.ShowTargets()
+
+    member private this.ShowTargets() =
         let targets = targetsForCurrentCategory()
 
         // Privacy data (cookies, history, app state DBs) signs users out, and "Check first"
-        // groups cost a long re-download, rebuild or re-index, so both are opt-in only.
-        if selectedGroups.Count = 0 then
-            for target in targets do
-                if CleanTargets.selectedByDefault target then
-                    selectedGroups.Add(groupKey target) |> ignore
+        // groups cost a long re-download, a rebuild or recovery data, so both are opt-in only.
+        let fresh = targets |> List.filter (fun target -> not (preselected.Contains target.Category))
+        for target in fresh do
+            preselected.Add(target.Category) |> ignore
+            if CleanTargets.selectedByDefault target then
+                selectedGroups.Add(groupKey target) |> ignore
 
         let resultLookup =
             currentScanResults
             |> List.groupBy (fun r -> groupKey r.Target)
             |> Map.ofList
 
-        let groupedTargets =
+        let rows =
             targets
             |> List.groupBy groupKey
             |> List.map (fun (key, items) ->
-                let first = items.Head
-                let results = defaultArg (Map.tryFind key resultLookup) []
-                let bytes = results |> List.sumBy (fun r -> r.EstimatedBytes)
-                let files = results |> List.sumBy (fun r -> r.FileCount)
-                let folders = results |> List.sumBy (fun r -> r.FolderCount)
-                let exists = results |> List.exists (fun r -> r.Exists)
-                let analyzed = Map.containsKey key resultLookup
-                (key, first, items.Length, bytes, files, folders, exists, analyzed))
-            |> List.sortBy (fun (_, target, _, _, _, _, _, _) -> target.Name)
-
-        let selectedVisible =
-            groupedTargets |> List.filter (fun (key, _, _, _, _, _, _, _) -> selectedGroups.Contains(key)) |> List.length
-        selectionTxt.Text <- sprintf "SELECTED: %d / %d" selectedVisible groupedTargets.Length
-
-        let cardBg = SolidColorBrush.Parse("#121212") :> IBrush
-        let textLow = Application.Current.FindResource("ThemeForegroundLowBrush") :?> IBrush
-        let primary = Application.Current.FindResource("PrimaryBrush") :?> IBrush
-        let warning = Application.Current.FindResource("WarningBrush") :?> IBrush
-
-        for (key, t, pathCount, bytes, files, folders, exists, analyzed) in groupedTargets do
-            let card = Border(Background = cardBg, CornerRadius = CornerRadius(8.0), Margin = Thickness(0.0, 0.0, 0.0, 6.0), Padding = Thickness(14.0, 10.0))
-            let row = Grid(ColumnDefinitions = ColumnDefinitions("*,110,110"))
-
-            let cb = CheckBox(IsChecked = Nullable<bool>(selectedGroups.Contains(key)), VerticalAlignment = VerticalAlignment.Center)
-            let nameStack = StackPanel(Spacing = 3.0, Margin = Thickness(10.0, 0.0, 0.0, 0.0))
-            let title = TextBlock(Text = t.Name, FontWeight = FontWeight.Bold, FontSize = 14.0)
-            if t.CheckFirst then
-                let titleRow = StackPanel(Orientation = Orientation.Horizontal, Spacing = 8.0)
-                let badge = TextBlock(Text = "CHECK FIRST", FontWeight = FontWeight.Bold, FontSize = 10.0, Foreground = warning, VerticalAlignment = VerticalAlignment.Center)
-                titleRow.Children.AddRange [title :> Control; badge]
-                nameStack.Children.Add(titleRow)
-            else
-                nameStack.Children.Add(title)
-            let detail =
-                let status = if not analyzed then "Not analyzed" elif exists then "Found" else "Not found"
-                let closeFirst =
-                    match t.CloseFirst with
-                    | Some close -> sprintf " | Skipped while %s is open" close.App
-                    | None -> ""
-                sprintf "%s | %s | %d rule paths%s" (CleanTargets.getCategoryName t.Category) status pathCount closeFirst
-            let detailTxt = TextBlock(Text = detail, FontSize = 11.0)
-            detailTxt.Foreground <- textLow
-            nameStack.Children.Add(detailTxt)
-            if not (String.IsNullOrEmpty(t.Description)) then
-                let descTxt = TextBlock(Text = t.Description, FontSize = 10.0, TextWrapping = TextWrapping.Wrap, MaxHeight = 34.0)
-                descTxt.Foreground <- textLow
-                nameStack.Children.Add(descTxt)
-            cb.Content <- nameStack
-            cb.IsCheckedChanged.Add(fun _ ->
-                match cb.IsChecked with
-                | v when v.HasValue && v.Value -> selectedGroups.Add(key) |> ignore
-                | _ -> selectedGroups.Remove(key) |> ignore
-                selectionTxt.Text <- sprintf "SELECTED: %d / %d" (groupedTargets |> List.filter (fun (k, _, _, _, _, _, _, _) -> selectedGroups.Contains(k)) |> List.length) groupedTargets.Length
-            )
-            Grid.SetColumn(cb, 0); row.Children.Add(cb)
-
-            let sizeText =
-                if not analyzed then "Analyze"
-                else formatBytes bytes
-            let sizeBlock = TextBlock(Text = sizeText, Foreground = primary, FontWeight = FontWeight.Bold, FontSize = 13.0, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center)
-            Grid.SetColumn(sizeBlock, 1); row.Children.Add(sizeBlock)
-
-            let fileText =
-                if not analyzed then "-"
-                else sprintf "%d" files
-            let filesBlock = TextBlock(Text = fileText, FontSize = 13.0, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center)
-            filesBlock.Foreground <- textLow
-            Grid.SetColumn(filesBlock, 2); row.Children.Add(filesBlock)
-
-            card.Child <- row
-            targetsList.Children.Add(card)
+                match cleanerRows.TryGetValue key with
+                | true, row -> row
+                | _ ->
+                    let row = CleanerRow(items.Head, items.Length, key, selectedGroups, showSelected)
+                    cleanerRows[key] <- row
+                    row)
+            |> List.sortBy (fun row -> row.Name)
+        for row in rows do row.Show(Map.tryFind row.Key resultLookup)
+        // The same groups keep their cards; only what changed in them is updated.
+        if rows <> shownRows then
+            shownRows <- rows
+            targetsList.ItemsSource <- List.toArray rows
+        showSelected ()
 
 type App() =
     inherit Application()
@@ -1128,7 +1064,20 @@ type App() =
         this.Styles.Add(editStyle)
     override this.OnFrameworkInitializationCompleted() =
         match this.ApplicationLifetime with
-        | :? IClassicDesktopStyleApplicationLifetime as d -> d.MainWindow <- MainWindow()
+        | :? IClassicDesktopStyleApplicationLifetime as d ->
+            ErrorLogging.watchWindow ()
+            let window = MainWindow()
+            window.Opened.Add(fun _ ->
+                let prune () =
+                    try
+                        // Leave the disk to startup first.
+                        Thread.Sleep(10000)
+                        let removed, failed = AppFiles.pruneOldRuntimes()
+                        if removed > 0 || failed > 0 then
+                            Log.Debug("Removed {Removed} runtime folders of other builds; {Failed} were in use or could not be removed", removed, failed)
+                    with ex -> Log.Warning(ex, "Could not remove runtime folders of other builds")
+                Thread(prune, IsBackground = true, Priority = ThreadPriority.Lowest).Start())
+            d.MainWindow <- window
         | _ -> ()
 
 module Main =
@@ -1136,14 +1085,14 @@ module Main =
     [<EntryPoint>]
     let main argv =
         try
-            AppLogging.configure None
+            AppLogging.configure ()
             AppDomain.CurrentDomain.UnhandledException.Add(fun args ->
                 match args.ExceptionObject with
                 | :? Exception as ex -> Log.Fatal(ex, "Unhandled AppDomain exception")
                 | other -> Log.Fatal("Unhandled AppDomain exception: {ExceptionObject}", other)
                 Log.CloseAndFlush())
+            ErrorLogging.watchTasks ()
 
-            AppFiles.initialize()
             let exitCode =
                 if argv.Length = 2 && argv[0] = "--analyze-browsers" then
                     let report = KuduBridge.analyze CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()

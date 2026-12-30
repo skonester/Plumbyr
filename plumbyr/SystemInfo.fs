@@ -12,7 +12,6 @@ type SystemInfoData = {
     Processor: string
     Memory: string
     GPU: string
-    DiskSpace: string
     Architecture: string
 }
 
@@ -72,25 +71,19 @@ module SystemInfo =
                 | _ -> None
         with _ -> None
 
-    let private queryFirst className (properties: string list) =
+    /// Reads each row of a WMI class with `read`, which must not keep the row.
+    let private query className (properties: string list) (read: ManagementBaseObject -> 'T option) =
         try
-            let query = sprintf "SELECT %s FROM %s" (String.concat ", " properties) className
-            use searcher = new ManagementObjectSearcher(query)
-            searcher.Get()
-            |> Seq.cast<ManagementObject>
-            |> Seq.tryHead
-        with _ -> None
-
-    let private queryAll className (properties: string list) =
-        try
-            let query = sprintf "SELECT %s FROM %s" (String.concat ", " properties) className
-            use searcher = new ManagementObjectSearcher(query)
-            searcher.Get()
-            |> Seq.cast<ManagementObject>
-            |> Seq.toList
+            let text = sprintf "SELECT %s FROM %s" (String.concat ", " properties) className
+            use searcher = new ManagementObjectSearcher(text)
+            use rows = searcher.Get()
+            [ for row in rows do
+                use row = row
+                yield! Option.toList (read row) ]
         with _ -> []
 
-    let private formatBytes bytes =
+    /// In 1024-based units, as Windows shows memory and drive sizes.
+    let formatBytes (bytes: uint64) =
         let gb = float bytes / 1073741824.0
         if gb >= 1024.0 then sprintf "%.2f TB" (gb / 1024.0)
         else sprintf "%.2f GB" gb
@@ -134,18 +127,27 @@ module SystemInfo =
             |> Array.toList
         with _ -> []
 
+    /// Bytes of physical memory in use, and installed.
+    let getMemoryUse () =
+        getMemoryStatus() |> Option.map (fun status -> status.ullTotalPhys - status.ullAvailPhys, status.ullTotalPhys)
+
+    /// Name, bytes used and size of each fixed drive.
+    let getDriveUse () =
+        fixedDisksFromDriveInfo()
+        |> List.choose (fun drive ->
+            try Some(drive.Name.TrimEnd('\\'), uint64 (drive.TotalSize - drive.TotalFreeSpace), uint64 drive.TotalSize)
+            with _ -> None)
+
     let private getWmiGpuDriverVersions () =
         let videoDrivers =
-            queryAll "Win32_VideoController" [ "Name"; "DriverVersion" ]
-            |> List.choose (fun gpu ->
+            query "Win32_VideoController" [ "Name"; "DriverVersion" ] (fun gpu ->
                 match stringValue gpu "Name" with
                 | Some name ->
                     Some(name, stringValue gpu "DriverVersion")
                 | None -> None)
 
         let signedDrivers =
-            queryAll "Win32_PnPSignedDriver" [ "DeviceName"; "DriverVersion"; "DeviceClass" ]
-            |> List.choose (fun driver ->
+            query "Win32_PnPSignedDriver" [ "DeviceName"; "DriverVersion"; "DeviceClass" ] (fun driver ->
                 let deviceClass = stringValue driver "DeviceClass" |> Option.defaultValue ""
                 if not (deviceClass.Equals("DISPLAY", StringComparison.OrdinalIgnoreCase)) then None
                 else
@@ -157,21 +159,19 @@ module SystemInfo =
         |> List.distinctBy fst
 
     let private getWmiGpuNames () =
-        queryAll "Win32_VideoController" [ "Name" ]
-        |> List.choose (fun gpu ->
-            match stringValue gpu "Name" with
-            | Some name -> Some name
-            | None -> None)
+        query "Win32_VideoController" [ "Name" ] (fun gpu -> stringValue gpu "Name")
 
-    let private lookupDriverVersion gpuName =
-        getWmiGpuDriverVersions()
-        |> List.tryPick (fun (name, version) ->
+    let private lookupDriverVersion versions (gpuName: string) =
+        versions
+        |> List.tryPick (fun (name: string, version) ->
             if name.Equals(gpuName, StringComparison.OrdinalIgnoreCase) then version
             elif gpuName.Contains(name, StringComparison.OrdinalIgnoreCase) || name.Contains(gpuName, StringComparison.OrdinalIgnoreCase) then version
             else None)
 
-    let private getDxgiAdapters () =
+    /// Driver versions come from Win32_PnPSignedDriver, one of the slowest WMI classes.
+    let private getDxgiAdapters includeDriverVersions =
         try
+            let versions = if includeDriverVersions then getWmiGpuDriverVersions() else []
             use factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>()
             let adapters = ResizeArray<GpuAdapterInfo>()
             let mutable index = 0u
@@ -193,7 +193,7 @@ module SystemInfo =
                             DedicatedVideoMemoryBytes = dedicatedVideoMemory
                             DedicatedSystemMemoryBytes = dedicatedSystemMemory
                             SharedSystemMemoryBytes = sharedSystemMemory
-                            DriverVersion = lookupDriverVersion desc.Description
+                            DriverVersion = lookupDriverVersion versions desc.Description
                             IsSoftware = isSoftware
                         })
                     finally
@@ -205,50 +205,36 @@ module SystemInfo =
             adapters |> Seq.toList
         with _ -> []
 
-    let getBasicInfo () =
-        {
-            OS = RuntimeInformation.OSDescription
-            Processor = Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") |> Option.ofObj |> Option.defaultValue unknown
-            Memory = unknown
-            GPU = unknown
-            DiskSpace = unknown
-            Architecture = RuntimeInformation.OSArchitecture.ToString()
-        }
-
     let getOsInfo () =
-        match queryFirst "Win32_OperatingSystem" [ "Caption"; "Version"; "BuildNumber" ] with
-        | Some os ->
-            let caption = stringValue os "Caption" |> Option.defaultValue RuntimeInformation.OSDescription
-            let version = stringValue os "Version" |> Option.defaultValue ""
-            let build = stringValue os "BuildNumber" |> Option.defaultValue ""
-            [ caption; version; if String.IsNullOrWhiteSpace build then "" else sprintf "Build %s" build ]
-            |> List.filter (String.IsNullOrWhiteSpace >> not)
-            |> String.concat " "
+        let value = getRegistryValue Registry.LocalMachine @"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        match value "ProductName" with
         | None -> RuntimeInformation.OSDescription
+        | Some product ->
+            // Windows 11 still calls itself Windows 10 in this value.
+            let name =
+                if Environment.OSVersion.Version.Build >= 22000 then product.Replace("Windows 10", "Windows 11")
+                else product
+            let build =
+                let number = string Environment.OSVersion.Version.Build
+                match value "UBR" with
+                | Some revision -> sprintf "(Build %s.%s)" number revision
+                | None -> sprintf "(Build %s)" number
+            [ Some name; value "DisplayVersion"; Some build ] |> List.choose id |> String.concat " "
 
     let getCpuInfo () =
-        match queryFirst "Win32_Processor" [ "Name" ] with
-        | Some cpu -> stringValue cpu "Name" |> Option.defaultValue unknown
-        | None ->
-            getRegistryValue Registry.LocalMachine @"HARDWARE\DESCRIPTION\System\CentralProcessor\0" "ProcessorNameString"
-            |> Option.orElse (Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") |> Option.ofObj)
-            |> Option.defaultValue unknown
+        getRegistryValue Registry.LocalMachine @"HARDWARE\DESCRIPTION\System\CentralProcessor\0" "ProcessorNameString"
+        |> Option.orElse (Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") |> Option.ofObj)
+        |> Option.map (fun name -> name.Trim())
+        |> Option.defaultValue unknown
 
     let getRamInfo () =
-        match queryFirst "Win32_ComputerSystem" [ "TotalPhysicalMemory" ] with
-        | Some system ->
-            uint64Value system "TotalPhysicalMemory"
-            |> Option.map formatBytes
-            |> Option.orElse (getMemoryStatus() |> Option.map (fun status -> formatBytes status.ullTotalPhys))
-            |> Option.defaultValue unknown
-        | None ->
-            getMemoryStatus()
-            |> Option.map (fun status -> formatBytes status.ullTotalPhys)
-            |> Option.defaultValue unknown
+        getMemoryStatus()
+        |> Option.map (fun status -> formatBytes status.ullTotalPhys)
+        |> Option.defaultValue unknown
 
     let getGpuInfo () =
         let dxgiGpus =
-            getDxgiAdapters()
+            getDxgiAdapters false
             |> List.filter (fun gpu -> not gpu.IsSoftware)
             |> List.map (fun gpu -> gpu.Name)
             |> List.distinct
@@ -263,39 +249,19 @@ module SystemInfo =
         | [ gpu ] -> gpu
         | many -> String.Join(", ", many)
 
-    let getDiskInfo () =
-        let disks =
-            queryAll "Win32_LogicalDisk" [ "DeviceID"; "DriveType"; "FreeSpace"; "Size" ]
-            |> List.choose (fun disk ->
-                let driveType = uint64Value disk "DriveType" |> Option.defaultValue 0UL
-                if driveType <> 3UL then None
-                else
-                    let id = stringValue disk "DeviceID" |> Option.defaultValue "Disk"
-                    let free = uint64Value disk "FreeSpace"
-                    let size = uint64Value disk "Size"
-                    match free, size with
-                    | Some freeBytes, Some sizeBytes -> Some(sprintf "%s %s free / %s total" id (formatBytes freeBytes) (formatBytes sizeBytes))
-                    | _ -> None)
-
-        if not (List.isEmpty disks) then String.Join("; ", disks)
-        else
-            let fallback =
-                fixedDisksFromDriveInfo()
-                |> List.map (fun drive -> sprintf "%s %s free / %s total" drive.Name (formatBytes (uint64 drive.AvailableFreeSpace)) (formatBytes (uint64 drive.TotalSize)))
-            if List.isEmpty fallback then unknown else String.Join("; ", fallback)
-
-    let getFullReport () =
+    /// What the Dashboard shows. Uses the registry, the memory API and DXGI, and asks WMI only
+    /// when DXGI finds no graphics card.
+    let getSummary () =
         {
             OS = getOsInfo()
             Processor = getCpuInfo()
             Memory = getRamInfo()
             GPU = getGpuInfo()
-            DiskSpace = getDiskInfo()
             Architecture = RuntimeInformation.OSArchitecture.ToString()
         }
 
     let getDiagnostics () =
-        let info = getFullReport()
+        let info = getSummary()
 
         let osItems = [
             add "Operating System" "OS" info.OS
@@ -310,8 +276,7 @@ module SystemInfo =
         ]
 
         let wmiDiskItems =
-            queryAll "Win32_LogicalDisk" [ "DeviceID"; "VolumeName"; "DriveType"; "FreeSpace"; "Size"; "FileSystem" ]
-            |> List.choose (fun disk ->
+            query "Win32_LogicalDisk" [ "DeviceID"; "VolumeName"; "DriveType"; "FreeSpace"; "Size"; "FileSystem" ] (fun disk ->
                 let driveType = uint64Value disk "DriveType" |> Option.defaultValue 0UL
                 if driveType <> 3UL then None
                 else
@@ -333,7 +298,7 @@ module SystemInfo =
 
         let videoItems =
             let dxgiItems =
-                getDxgiAdapters()
+                getDxgiAdapters true
                 |> List.filter (fun gpu -> not gpu.IsSoftware)
                 |> List.map (fun gpu ->
                     let dedicated = formatGpuMemory gpu.DedicatedVideoMemoryBytes
@@ -343,15 +308,12 @@ module SystemInfo =
 
             if not (List.isEmpty dxgiItems) then dxgiItems
             else
-                queryAll "Win32_VideoController" [ "Name"; "AdapterRAM"; "DriverVersion" ]
-                |> List.mapi (fun index gpu ->
-                    let name = stringValue gpu "Name" |> Option.defaultValue (sprintf "GPU %d" (index + 1))
-                    let ram =
-                        uint64Value gpu "AdapterRAM"
-                        |> Option.map formatBytes
-                        |> Option.defaultValue unknown
+                query "Win32_VideoController" [ "Name"; "AdapterRAM"; "DriverVersion" ] (fun gpu ->
+                    let ram = uint64Value gpu "AdapterRAM" |> Option.map formatBytes |> Option.defaultValue unknown
                     let driver = stringValue gpu "DriverVersion" |> Option.defaultValue unknown
-                    add "Display" name (sprintf "VRAM: %s, Driver: %s" ram driver))
+                    Some(stringValue gpu "Name", sprintf "VRAM: %s, Driver: %s" ram driver))
+                |> List.mapi (fun index (name, value) ->
+                    add "Display" (name |> Option.defaultValue (sprintf "GPU %d" (index + 1))) value)
 
         [ osItems; hardwareItems; diskItems; videoItems ]
         |> List.concat
@@ -375,8 +337,3 @@ module SystemInfo =
             lines.Add(""))
 
         lines |> Seq.toList
-
-    let getDetailedInfoAsync () =
-        async {
-            return getFullReport()
-        }

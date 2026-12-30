@@ -362,8 +362,11 @@ let runTests () =
         window.Content <- view.ResultsPage
         let fileRows () = descendants<StackPanel> view.ResultsPage |> Seq.find (fun p -> p.Name = "RecoveryFileRows")
         check ((fileRows()).Children.Count = 100) "Result page exceeded its row bound"
-        click (button "Next" view.ResultsPage)
-        check ((fileRows()).Children.Count = 25 && hasText "Page 2 of 2" view.ResultsPage) "Remaining results are inaccessible"
+        let pager = descendants<Synthora.Controls.Pagination> view.ResultsPage |> Seq.exactlyOne
+        pager.NextPage()
+        check ((fileRows()).Children.Count = 25 && pager.PageCount = 2 && not pager.CanGoNext) "Remaining results are inaccessible"
+        use pagerFrame = window.CaptureRenderedFrame()
+        pagerFrame.Save(Path.Combine(root, ".build", "recovery-pager.png"), PngBitmapEncoderOptions.Default)
         let search = descendants<TextBox> view.ResultsPage |> Seq.head
         search.Text <- "Document 0001"
         waitUntil "name search" (fun () -> hasText "1 matching" view.ResultsPage)

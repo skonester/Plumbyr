@@ -144,4 +144,6 @@ module KuduBridge =
             stopWorker()
     }
 
-    let analyze cancellationToken = analyzeWith (defaultSettings()) cancellationToken
+    /// Runs off the caller's thread: the first call unpacks and verifies the bundled Node.
+    let analyze (cancellationToken: CancellationToken) : Task<BrowserAnalysis> =
+        Task.Run<BrowserAnalysis>((fun () -> analyzeWith (defaultSettings()) cancellationToken), cancellationToken)
