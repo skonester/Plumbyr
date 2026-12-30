@@ -12,7 +12,13 @@ Reclaim disk space, find storage hogs, and troubleshoot your PC from one app. Pr
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
 [![Windows 10 and 11 x64](https://img.shields.io/badge/Windows-10%20%26%2011%20x64-0078D4)](#get-started)
 
-**[Download the latest release](https://github.com/skonester/Plumbyr/releases/latest)** · [Report a bug](https://github.com/skonester/Plumbyr/issues) · [Technical guide](docs/architecture.md)
+**[Download the latest release](https://github.com/skonester/Plumbyr/releases/latest)** · [Is it safe?](#is-it-safe) · [Report a bug](https://github.com/skonester/Plumbyr/issues) · [Technical guide](docs/architecture.md)
+
+![Plumbyr's Dashboard, with cleanup totals, hardware details, memory and drive use](docs/images/dashboard.png)
+
+| Clean only what you tick | Choose your Windows tweaks |
+| --- | --- |
+| ![App Cleanup listing application caches, with Analyze and Clean selected buttons](docs/images/cleaner.png) | ![Windows Optimization, with a description of each tweak and an option to create a restore point first](docs/images/optimize.png) |
 
 ## Why use Plumbyr?
 
@@ -29,15 +35,72 @@ Reclaim disk space, find storage hogs, and troubleshoot your PC from one app. Pr
 
 ## Get started
 
-**Windows 10 or 11, x64. Administrator access is required.**
+**Windows 10 (version 2004 or later) or Windows 11, x64. Administrator access is required.**
 
 1. Open [Releases](https://github.com/skonester/Plumbyr/releases/latest) and download the **setup** executable to install, or the **portable** executable to run directly.
-2. Launch Plumbyr and approve the Windows administrator prompt.
-3. Choose a cleanup category, select **Analyze**, review the results, then clean the items you want to remove.
+2. [Check your download](#check-your-download). It takes a minute.
+3. Launch Plumbyr. [Windows will probably warn you](#what-windows-may-show-you) before it opens.
+4. Choose a cleanup category, select **Analyze**, review the results, then clean the items you want to remove.
 
-For a look at disk usage without deleting anything, start with **Space map**. Use **Browsers** to inspect Chromium browser caches, or **Sleep** to investigate sleep and wake behavior.
+To look around without deleting anything, start with **Space map**.
 
-Cleanup permanently deletes selected files. Privacy-data cleanup can sign you out of apps and websites. Compacting WSL or Docker disks shuts WSL down and quits Docker Desktop first. QuickOff may hibernate depending on your PC.
+## Is it safe?
+
+Plumbyr runs as administrator and deletes files, so it's right to be careful with it. Here is what it does, and how to check.
+
+- **You can read the code.** Everything is in this repository. GitHub builds each release from it with a [public workflow](.github/workflows/release.yml), and the [build logs](https://github.com/skonester/Plumbyr/actions/workflows/release.yml) are public too.
+- **No ads, account or telemetry.** Plumbyr doesn't send your data anywhere. It goes online only through Windows: Windows Update when you check for or install drivers, and Windows' repair tools if they need replacement files. Commands you type in Command Center can go online too.
+- **Nothing is cleaned until you confirm.** **Analyze** only measures. Privacy data, and groups marked **Check first**, are never ticked for you.
+- **It doesn't start with Windows** unless you turn on sign-in start on the Sleep page.
+
+### Why it needs administrator access
+
+Windows protects many of the things Plumbyr works with: system temporary files, Windows Update leftovers, drivers, restore points, and the raw disk access that file recovery uses. The whole app runs as administrator, including Command Center, so a command you type there has full control of your PC.
+
+![Command Center running the Windows Command Prompt](docs/images/command-center.png)
+
+### What Windows may show you
+
+Plumbyr's executables **aren't digitally signed**, so Windows can't confirm who published them. Check your download before you continue past any of these messages.
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| Your browser says the file isn't commonly downloaded | Each new release starts with no reputation at Microsoft. | Keep the file, then check it. |
+| **Windows protected your PC** (SmartScreen) | The same reason: an unsigned file that Windows hasn't seen often. | If the checksum matches, select **More info**, then **Run anyway**. |
+| **Do you want to allow this app to make changes?** with **Unknown publisher** | The administrator prompt. It appears each time you open Plumbyr. | Select **Yes** if you just opened Plumbyr yourself. |
+| **Smart App Control** blocks it (Windows 11) | It blocks unsigned apps that Microsoft doesn't know, and [has no exception for a single app](https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003). | We don't recommend turning it off just for Plumbyr. |
+| **Controlled folder access** blocks a change | Ransomware protection stops unfamiliar apps from changing protected folders. | Leave it blocked, or allow Plumbyr in Windows Security if you want that cleanup. |
+| **Windows Security names a threat** | It may be a false alarm, but don't assume so. | Don't run the file. See below. |
+
+Some of what Plumbyr does can look suspicious to antivirus software, because malware does similar things:
+
+- It unpacks its bundled tools to `%LOCALAPPDATA%\Plumbyr\runtime`, including Node.js, the file recovery engine and PowerShell scripts.
+- It runs some of those PowerShell scripts with `-ExecutionPolicy Bypass`, because they aren't signed either.
+- It deletes many files at once, reads disks directly to recover files, and can change Windows' privacy and startup settings.
+
+**If your antivirus names a threat,** leave the file quarantined and compare its checksum. If it doesn't match, delete the file. If it matches, [open an issue](https://github.com/skonester/Plumbyr/issues) with the threat name and the Plumbyr version. You can also [send the file to Microsoft](https://www.microsoft.com/wdsi/filesubmission) for analysis. **You never need to turn off your antivirus to use Plumbyr.**
+
+### Check your download
+
+Download only from this repository's [Releases](https://github.com/skonester/Plumbyr/releases) page. Each release includes `SHA256SUMS.txt`. Open PowerShell in your download folder and run:
+
+```powershell
+Get-FileHash .\Plumbyr-*.exe -Algorithm SHA256 | Format-List Path, Hash
+```
+
+The hash must match the line for that file in `SHA256SUMS.txt`; capital letters don't matter. A match means you have the same file that is on the release page. For a second opinion, right-click the file and scan it with Microsoft Defender, or upload it to [VirusTotal](https://www.virustotal.com/).
+
+### Before you clean
+
+- Cleaned files are **permanently deleted**. They don't go to the Recycle Bin.
+- Cleaning privacy data can sign you out of apps and websites.
+- Compacting WSL or Docker disks shuts WSL down and quits Docker Desktop first.
+- QuickOff may hibernate your PC instead of putting it to sleep.
+- Create a restore point before applying Windows tweaks; the option is on by default. A restore point doesn't bring back cleaned files.
+
+### Remove Plumbyr
+
+Uninstall it from **Settings > Apps**, or delete the portable executable. If you turned on sign-in start, turn it off on the Sleep page first. Your cleanup history and logs stay in `%LOCALAPPDATA%\Plumbyr`; delete that folder to remove everything.
 
 ## Help and development
 

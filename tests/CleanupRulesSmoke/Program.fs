@@ -558,12 +558,16 @@ let mainWindow visitScanningPages =
     let shell = terminal.Pid
     typed "echo it-is-%OS%"
     until "A typed command didn't run" (fun () -> (screen()).Contains "it-is-Windows_NT" && atPrompt ())
+    // The README shows this picture, so it has nothing from this PC in it.
+    typed "cls & ver"
+    typed "ping -n 2 127.0.0.1"
+    until "Ping didn't finish" (fun () -> (screen()).Contains "Average =" && atPrompt ())
+    render "command-center"
     typed "doskey /macros"
     let shown (item: PromptShortcut) = (screen()).Contains(item.Name + "=", StringComparison.Ordinal)
     until "A shortcut is missing" (fun () -> PromptShortcuts.all |> List.forall shown && atPrompt ())
     click "🔍 Top Processes"
     until "Top Processes showed nothing" (fun () -> (screen()).Contains "RAM(MB)" && (screen()).Contains "-----------" && atPrompt ())
-    render "command-center"
     // A command keeps running while another page is open.
     typed "ping -n 3 127.0.0.1 >nul & echo still-%OS%"
     page NavDashboard
